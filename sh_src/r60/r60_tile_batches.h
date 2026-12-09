@@ -60,9 +60,15 @@ static inline void r60_tb_pixels(volatile uint16_t *out, const uint32_t *in,
 {
     unsigned y;
     for (y=0; y<8u; y++) {
+#ifdef R60_TILES4
+        uint32_t r=in[y];
+        unsigned p0=(r>>28)&7u,p1=(r>>24)&7u,p2=(r>>20)&7u,p3=(r>>16)&7u;
+        unsigned p4=(r>>12)&7u,p5=(r>>8)&7u,p6=(r>>4)&7u,p7=r&7u;
+#else
         uint32_t h=in[y*2u], l=in[y*2u+1u];
         unsigned p0=(h>>24)&7u,p1=(h>>16)&7u,p2=(h>>8)&7u,p3=h&7u;
         unsigned p4=(l>>24)&7u,p5=(l>>16)&7u,p6=(l>>8)&7u,p7=l&7u;
+#endif
         p0=(p0||bg)?map[p0]:0u; p1=(p1||bg)?map[p1]:0u;
         p2=(p2||bg)?map[p2]:0u; p3=(p3||bg)?map[p3]:0u;
         p4=(p4||bg)?map[p4]:0u; p5=(p5||bg)?map[p5]:0u;

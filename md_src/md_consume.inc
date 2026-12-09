@@ -50,23 +50,14 @@ void partb_end_hook(void)
 	 * fine. A WRAM->VRAM DMA burst after the raise breaks the frame on
 	 * silicon; before the raise it does not. Moved into partb_hook.) */
 }
-/* PART-B HOOK. md_start.s calls this at the top of fmgate_partb, i.e.
- * after the game's IRQ4 has returned and before FM is raised -- the one
- * place on the line's vint path that runs late in vblank from C. The
- * cart -> VRAM walk lives here because 68K cart reads at the TOP of
- * vblank collapse the FPGA's frame (see slim_fetch / CART_READ_AT). */
+/* PART-B HOOK. md_start.s calls this at the top of fmgate_partb: after the game's
+ * IRQ4 has returned and before FM is raised. */
 __attribute__((section(".data")))
 void partb_hook(void)
 {
 #if defined(FBX_STAGE) && defined(FBX_ECHO)
 	fbx_echo_belt();
 #endif
-	/* THE ONE SPOT THE FPGA ACCEPTS THE DMA: first thing after the game's
-	 * IRQ4, before the FM raise (slim21-25 landed here and worked; the
-	 * consume top, after the fetch, and after the raise all lost the
-	 * background ON THE FPGA while ares rendered every one; real 32X
-	 * hardware has not been tried). */
-	slim_dma();
 }
 __attribute__((section(".data"), noinline))
 static void md_consume(uint32_t pkt_base) {
@@ -76,11 +67,19 @@ static void md_consume(uint32_t pkt_base) {
 	 * deferred for the whole level: art in VRAM, black pens (Mike,
 	 * 2026-09-20: "the palette swap at Neff is what triggers the
 	 * background"). The fetch drains it in partb_hook instead.) */
-	if (*(volatile uint16_t*)0xA15100 & 0x8000) {
-		(*(volatile uint16_t*)0xFFA0F2)++;   /* diag: consume skipped, FM still up */
+#ifdef R60_WRAM_PLANES
+	if (pkt_base != (uint32_t)r60_wram_a && pkt_base != (uint32_t)r60_wram_b)
+#endif
+	{
+		if (*(volatile uint16_t*)0xA15100 & 0x8000) {
+			(*(volatile uint16_t*)0xFFA0F2)++;   /* diag: consume skipped, FM still up */
+			return;
+		}
+#ifndef R60_WRAM_PLANES
+		if (*(volatile uint16_t*)0xA15100 & 0x8000)
+			return;
+#endif
 	}
-	if (*(volatile uint16_t*)0xA15100 & 0x8000)
-		return;
 		// PIVOT SLICE 1b — RECEIVE A TILE BATCH AND PUSH IT TO VRAM.
 		// FM is 0, so the FB window at 0x840000 is ours to read. The
 		// packet is self-describing; re-uploading a batch we already
@@ -101,6 +100,9 @@ static void md_consume(uint32_t pkt_base) {
 			volatile uint16_t *live = (volatile uint16_t*)pkt_base;
 			volatile uint16_t *sc = live;
 			uint16_t r60_isB = (pkt_base == 0x85E800uL);
+#ifdef R60_WRAM_PLANES
+			if (pkt_base == (uint32_t)r60_wram_b) r60_isB = 1;
+#endif
 			if (r60_isB) *(volatile uint16_t*)0xFFA08E =
 				*(volatile uint16_t*)0xC00008;    /* B: entry */
 			// last-magic diag RELOCATED to WRAM 0xFFA020 (LOOP 13 part 4):
@@ -117,7 +119,11 @@ static void md_consume(uint32_t pkt_base) {
 				(*(volatile uint16_t*)0xFFB0E2)++;        // diag: packets consumed
 				/* per-buffer census (0xFFA076+, free): who consumes,
 				 * carrying what */
+#ifdef R60_WRAM_PLANES
+				if (!r60_isB) {
+#else
 				if (pkt_base == 0x857000uL || pkt_base == R60_PKTODD_68K) {
+#endif
 					(*(volatile uint16_t*)0xFFA076)++;
 					*(volatile uint16_t*)0xFFA078 = live[1];
 				} else {
@@ -220,53 +226,7 @@ static void md_consume(uint32_t pkt_base) {
 				*vdp_data_port = sc[4];    /* VSRAM 2 = plane B vy */
 				*vdp_ctrl_wide = ((uint32_t)0x4000u << 16) | 0x10u;
 				*vdp_data_port = sc[6];    /* VSRAM 0 = plane A vy */
-				if (typ == 0) {
-				/* SLIM PIPELINE (docs/design/SLIM-PIPELINE.md): the SH-2
-				 * ships a 2-WORD record (slot|fg<<15, blk*64+code) and the
-				 * 68K fetches the art from cart itself. cart -> 68K -> VRAM
-				 * is two payload copies against the FB route's three.
-				 *
-				 * STAGE HERE, SHIP LATER (2026-09-19, rig-proven). This
-				 * consume runs at the TOP of vblank, and 68K cart-window
-				 * reads here collapse the FPGA's picture (64 reads on the
-				 * line: 7-11% non-black) while the same 64 reads after the
-				 * game's IRQ4 has returned are clean (99%). The master's
-				 * V-ISR needs the cart bus in early vblank and the adapter
-				 * gives a pending 68K access priority (S32X_MiSTer IF.sv,
-				 * the ROM arbiter). ares charges instruction cycles only and
-				 * cannot see it: every slim build rendered there. So this
-				 * branch only COPIES the records to WRAM; slim_fetch() reads
-				 * the art after the game's IRQ4 and slim_dma() lands it
-				 * next vint -- see the SLIM PIPELINE STATE comment. */
-					{
-					volatile uint16_t *e = sc + 8;
-					slim_walk(e, cnt);
-					}
-					{
-					/* FETCH HERE (slim28, 2026-09-20): cart -> slim_art now, so
-					 * the DMA at the start of partb_hook lands this vint's art
-					 * in this vint. The FPGA accepts the DMA only at that spot
-					 * (slim18-20, 26, 27 lost the background elsewhere); the
-					 * "cart reads in the consume kill the FPGA" reading was a
-					 * title-screen misread (LESSONS 2026-09-20). */
-					slim_fetch();
-					}
-					/* THE SCROLL RUNS ON BOTH PATHS. It used to sit
-					 * inside the FB branch, and the first TILE_SLIM cut
-					 * spliced that branch out with `} else if (0) {` --
-					 * which silently took the hscroll table write with
-					 * it. Under slim the planes therefore never got a
-					 * scroll value at all, which is a black screen, not
-					 * a tile defect. That is why the failure survived
-					 * SLIMCAP=8, the stride fix, and every read-route
-					 * experiment: none of them were the bug. */
-					{	/* scroll rides the tile chunk too: sc[3]/sc[7] */
-						*vdp_ctrl_wide = ((uint32_t)(0x4000u | 0x3C00u) << 16) | 3u;
-						*vdp_data_port = sc[3];
-						*vdp_data_port = sc[7];
-					}
-
-				} else {
+				if (typ != 0) {   /* type 1 is the only packet the SH-2 sends; type 0 (cart-art records) is retired */
 					/* NT_WRAP chunk: mirror-diffed rows; each span's
 					 * cells are contiguous in the FB — DMA per span. */
 					volatile uint16_t *e = sc + 8;
@@ -353,23 +313,17 @@ static void md_consume(uint32_t pkt_base) {
 					}
 					if (sc[1] & 0x4000u) {   /* art tail: [n] n x [slot][16 words] */
 						uint16_t na = *e++;
-						slim_walk(e, na);        /* mixed records (2026-09-21) */
+#ifdef R60_WRAM_PLANES
+                        uint32_t source_end = 0x860000uL;
+                        if (sc == r60_wram_a)
+                            source_end = (uint32_t)(sc + r60_wram_na);
+                        else if (sc == r60_wram_b)
+                            source_end = (uint32_t)(sc + r60_wram_nb);
+                        slim_walk(e, na, source_end);
+#else
+                        slim_walk(e, na);
+#endif
 						(*(volatile uint16_t*)0xFFA0F0) += na;
-						na = 0;
-						slim_fetch();            /* fetch the tail's art this vint too, not at the next batch */
-						for (uint16_t i = 0; i < na; i++, e += 17) {
-							uint32_t va = (uint32_t)e[0] * 32u;
-							if (va + 32u > 0xB000u) continue;
-							uint32_t src = ((uint32_t)(e + 1)) >> 1;
-							*(volatile uint16_t*)VDP_CTRL_PORT = 0x9310;
-							*(volatile uint16_t*)VDP_CTRL_PORT = 0x9400;
-							*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9500 | (src & 0xFF));
-							*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9600 | ((src >> 8) & 0xFF));
-							*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9700 | ((src >> 16) & 0x7F));
-							*vdp_ctrl_wide = ((uint32_t)(0x4000u | (va & 0x3FFFu)) << 16)
-								| (((va >> 14) & 3u) | 0x80u);
-						}
-						(*(volatile uint16_t*)0xFFA0F0) += na;   /* diag: tail records */
 					}
 					(*(volatile uint16_t*)0xFFB0B6) =
 						*(volatile uint16_t*)0xC00008;
@@ -407,7 +361,11 @@ static void md_consume(uint32_t pkt_base) {
 						 * the same rule and for the same reason: the block re-ships every
 						 * window, so a skipped frame just keeps the last colours. */
 						{
+#ifdef R60_WRAM_PLANES
+							uint32_t s4 = (uint32_t)(sc + R60_WRAM_PLANES_PALETTE + 49u) >> 1;
+#else
 							uint32_t s4 = 0x85EDC2uL >> 1;
+#endif
 							/* AUTOINC TO 2 FIRST, 2026-10-10. The hunk this came from left
 							 * this line out and the 15 words never landed: CRAM line 0 read
 							 * zero in every dump. mdspr_consume sets it before the same DMA

@@ -6,6 +6,14 @@ Accuracy first, then the fewest payload copies the hardware allows.
 
 Everything below is measured. Where a number is an estimate it says so.
 
+**Status (2026-11-18): history.** The cart route described here (2-word
+records, `slim_fetch`, `slim_dma`, the baked blob `sh_src/tiles_md.bin`,
+flags `TILESLIM` / `SLIMCAP` / `TILESMD`) is no longer in the tree. The
+r60 renderer ships tile art inline in its name-table packets
+(`r60_art_tail2` in `sh_src/r60/r60_planes.c`) and the 68K lands it by
+VDP DMA from the framebuffer (`slim_walk` in `md_src/md_slim.inc`). The
+hardware findings in section 1 still hold.
+
 ## 1. What the hardware allows
 
 | route | payload copies | verdict |

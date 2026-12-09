@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sh_src/mars4s.ld from sh_src/mars4.ld: the CARTSSF=1 layout. KIT.
+"""Generate the compact banked or linear cart layout from sh_src/mars4.ld.
 
 The SSF2 mapper (docs/design/SILICON.md 4e) pages 512 KB slots of the low 4 MB. The music
 stream (sh_src/pages_data.s, cart 0x400000 onward) is read through slot 7, so slot 7
@@ -17,6 +17,8 @@ so the SSF layout repacks the low 4 MB (sprites.bin trimmed by 176 KB, sh_src/sp
     slot 7                   0x380000..0x400000   THE WINDOW, empty
     .pages                   0x400000..           the stream bank (or the gate's markers)
 
+The linear compatibility layout keeps the 4 MiB ROM limit and places the
+full music blob and sprite working set together in the fixed slot 7.
 Every move is an exact text replacement with its count asserted, so a drifted mars.ld fails
 here instead of linking something else.
 """
@@ -28,12 +30,15 @@ if sys.argv[1:] == ['--winoff']:    # the Makefile asks: one source for the layo
     print('0x%X' % WINOFF)
     sys.exit(0)
 if len(sys.argv) < 3:
-    raise SystemExit("usage: gen_ld_ssf.py SRC DST [--workset-clipram=1|2] [--workset-code=4096|8192|fixed] [--launcher]")
+    raise SystemExit("usage: gen_ld_ssf.py SRC DST [--workset-clipram=1|2] [--workset-code=4096|8192|fixed] [--launcher|--flat]")
 clipram = codebytes = 0
-fixedcode = launcher = False
+fixedcode = launcher = flat = False
 for option in sys.argv[3:]:
     if option == '--launcher' and not launcher:
         launcher = True
+        continue
+    if option == '--flat' and not flat:
+        flat = True
         continue
     if option.startswith('--workset-clipram='):
         if clipram or option not in ('--workset-clipram=1','--workset-clipram=2'):
@@ -45,6 +50,8 @@ for option in sys.argv[3:]:
         fixedcode=True
     else:
         raise SystemExit("workset code mode must be4096,8192 or fixed; no duplicate or unknown options")
+if flat and (launcher or not codebytes):
+    raise SystemExit("--flat requires a fixed-size workset code slot and excludes the launcher")
 src, dst = sys.argv[1], sys.argv[2]
 s = open(src).read()
 edits = [
@@ -68,6 +75,8 @@ edits = [
      "ASSERT(0x02300000 + SIZEOF(.portcode) <= 0x02380000"),
 ]
 for a, b in edits:
+    if flat and a == 'LENGTH = 0x00400000':
+        continue
     n = s.count(a)
     want = 2 if a.startswith("ASSERT(__romimg_end") else 1     # mars.ld carries that guard twice
     assert n == want, f"gen_ld_ssf: anchor found {n} times, not {want}: {a!r}"
@@ -77,10 +86,13 @@ pages = ("\t.spriteworkset 0x02380000 : AT(SIZEOF(.spriteworkset) == 0 ? 0 : 0x0
          "\tASSERT(SIZEOF(.spriteworkset) == 0 || ADDR(.portcode) + SIZEOF(.portcode) <= ADDR(.spriteworkset), \".portcode overlaps physical working-set page 7\")\n"
          "\tASSERT(ADDR(.spriteworkset) + SIZEOF(.spriteworkset) <= 0x02400000, \".spriteworkset overlaps normal level pages\")\n"
          "\t.pages 0x02400000 : AT(0x00400000) { KEEP(*(.pages)) } > rom\n"
+         "\tASSERT(DEFINED(_sprite_workset_phase2_page) ? (((_sprite_workset_phase2_page - 0x02000000) / 0x80000) == _r60_workset_phase2_page_number) : 1, \"phase-2 working-set page number differs between mapper and link layout\")\n"
          "\tASSERT(DEFINED(_launcher_page_blob) ? ((_launcher_page_blob & 0x7FFFF) == 0 && _launcher_page_blob >= 0x02400000) : 1, \"the launcher page must start on a 512 KB page above the game pages\")\n"
          "\t/* the SH-2 synth lane's register rows (retired): after .portdata, under .portrom */\n"
          "\t.opmrows 0x022B0C00 : AT(0x002B0C00) { KEEP(*(.opmrows)) } > rom\n"
          "\tASSERT(ADDR(.opmrows) + SIZEOF(.opmrows) <= 0x022C0000, \".opmrows overflows into .portrom at 0x2C0000\")\n")
+if flat:
+    pages += '\tASSERT(SIZEOF(.pages) == 0, "flat cartridge contains mapper pages")\n'
 if codebytes:
     codeoff = 0x80000 - 64 - codebytes
     codeaddr = 0x02380000 + codeoff
@@ -126,9 +138,10 @@ s = s.replace(anchor, pages + anchor)
 # THE BAKED-ART WINDOWS (R60BAKEART, tools/bake_art.py, 2026-11-04): the SH-2-readable gaps of
 # this layout. Window 0 is the tail of page 8 behind the music blob (sh_src/pages_data.s, slot 7
 # shows page 8 from boot); windows 1-3 are the straight gaps below the slot-7 window (the gap
-# above .text is NOT one: the .data/.ramtext load images sit there, __romimg_end ~0x231600). Each is
-# pinned, and each ASSERT fires only when the window is in use, so a rom without the bake is
-# unchanged. The addresses are the --chunks the Makefile hands the bake; change both together.
+# above .text is normally NOT one: the .data/.ramtext load images sit there. Exact tile dedup
+# shortens those images enough for optional window 4 at 0x21E7000. Each window is pinned, and
+# each ASSERT fires only when it is in use, so a rom without the bake is unchanged. The addresses
+# are the --chunks the Makefile hands the bake; change both together.
 artwin = (
     "\t.artbake1 0x02375000 : AT(0x00375000) { KEEP(*(.artbake1)) } > rom\n"
     "\tASSERT(SIZEOF(.artbake1) == 0 || 0x02300000 + SIZEOF(.portcode) <= 0x02375000, \".portcode grew into the baked-art window 1 at 0x375000\")\n"
@@ -139,7 +152,10 @@ artwin = (
     "\tASSERT(ADDR(.artbake2) + SIZEOF(.artbake2) <= 0x022C0000, \".artbake2 overflows into .portrom at 0x2C0000\")\n"
     "\t.artbake3 0x02298000 : AT(0x00298000) { KEEP(*(.artbake3)) } > rom\n"
     "\tASSERT(SIZEOF(.artbake3) == 0 || ADDR(.sfxdata) + SIZEOF(.sfxdata) <= 0x02298000, \".sfxdata grew into the baked-art window 3 at 0x298000\")\n"
-    "\tASSERT(ADDR(.artbake3) + SIZEOF(.artbake3) <= 0x0229E100, \".artbake3 overflows into .mdsprart at 0x29E100\")\n")
+    "\tASSERT(ADDR(.artbake3) + SIZEOF(.artbake3) <= 0x0229E100, \".artbake3 overflows into .mdsprart at 0x29E100\")\n"
+    "\t.artbake4 0x021E7000 : AT(SIZEOF(.artbake4) == 0 ? 0 : 0x001E7000) { KEEP(*(.artbake4)) } > rom\n"
+    "\tASSERT(SIZEOF(.artbake4) == 0 || __romimg_end <= 0x001E7000, \"RAM load image grew into tile-dedup art window 4\")\n"
+    "\tASSERT(ADDR(.artbake4) + SIZEOF(.artbake4) <= 0x02234000, \".artbake4 overflows into speech data at 0x234000\")\n")
 # Optional worker/probe code stays resident in low slots4/5, never the paged
 # slot7 window. These gaps are bounded by their real neighboring owners; do
 # not borrow space by weakening the existing load-image/art/audio fences.
@@ -227,4 +243,4 @@ if launcher:
     assert s.count(end) == 1
     s = s.replace(end, end + lt)
 open(dst, "w").write(s)
-print(f"{dst}: the CARTSSF layout, slot 7 free")
+print(f"{dst}: {'flat 4 MiB layout, fixed slot 7' if flat else 'CARTSSF layout'}")

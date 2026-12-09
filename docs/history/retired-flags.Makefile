@@ -3616,3 +3616,353 @@ endif
 ifdef PORTNOPALPROBE
 SHCCFLAGS += -DPORT_NOPALPROBE   # the palette-collapse detector (port_pal_probe, 2026-10-04) off the tick: two 128-set uncached scans + a 256-byte WRAM scan a tick, ~5.7 master lines a vint (ares profile, fight 600-700); it only writes port_watch_out[180..188]
 endif
+
+# ---- retired 2026-11-17: blocks whose defines no source reads ----
+# `make ... FRAMEDONE=1` = LOOP29 186 / LOOP-DECOMPILE 70. The game knows
+# exactly when its frame is complete -- the instant its main loop reaches
+# its wait -- and the pipeline has been inferring it from windows and
+# phases, with 0.42 of the echo phase spent waiting on a launch it could
+# have had earlier. A thunk at the gameplay loop's own wait call raises
+# COMM10 bit 15, and the master launches on that. Needs the SH-2 side:
+# FRAMEDONE=1 sets both. FRAMEDONEWAIT=n (default 3) is the timeout for
+# scenes whose wait is not the gameplay loop's.
+# LATENCY patch, not throughput: the slave does the same work, sooner.
+ifdef FRAMEDONE
+export FRAMEDONE
+# LOOP29 187: the MD side needs it too, and I shipped a build with it on
+# the SH-2 ONLY -- so the thunk had no `ori` and the publishes did not
+# preserve the bit. It measured 0% told, which was my flag plumbing and
+# not the idea.
+endif
+
+# ROWDEFER=1 = re-arm the row-defer ship gate (historical). It killed
+# the purple band on 2026-08-25, but the BG backstop then fixed the
+# purple at the ROOT, and the gate's cost surfaced in Mike's corpus
+# 2026-08-26: ~26 deferred rows/frame ship TWO-frame-stale — the thin
+# displaced strips he boxed in frame 800. With the gate off: purple
+# still 0 (backstop holds), BAD1 best-ever 160. Superseded; off by
+# default.
+ifndef ROWDEFER
+endif
+
+# SHADCAP=n = max shadow-record height that gets TRUE darkening (taller
+# renders silhouette). 48 was the old budget cap; 255 measured clean
+# 2026-08-26 (cadence 1.049, bad1 145 best-ever) WITH the stale-LUT
+# fallback and the through-stipple — the three ship together.
+SHADCAP ?= 255
+
+# MDSTATIC=1 = STATIC-SCENE arc (docs/design/STATIC-SCENE.md): per-scene
+# static MD pen tables (tools/mdpen_bake.py -> sh_src/pal_scenes_md.h)
+# installed at the PALSTATIC scene load, the table's sets pinned against
+# eviction and drift-free, and a VRAM slot-map flush at display-off so
+# the old scene's tiles never compete with the new scene's. Fixes the
+# random-boot flat sky / missing clouds (HANDOFF-SESSION8 4b). Needs
+# PALSTATIC=1 (the load site) and MD_BG (the allocator).
+ifdef MDSTATIC
+ifdef PALSTATIC
+else ifneq ($(filter ship ship-us ship-jp,$(MAKECMDGOALS)),)
+# `make ship-us MDSTATIC=1`: the outer make has no PALSTATIC yet; the
+# sub-make carries SHIP_US (PALSTATIC=1) plus this flag and defines it.
+else
+$(error MDSTATIC installs at the PALSTATIC scene load - add PALSTATIC=1)
+endif
+endif
+
+# R60ROWCLR: always on since the option strip; the span clear is the only clear (2026-11-17)
+# `R60ROWCLR=1` (with R60PLOT5) = the bank clear zeroes each drawn sprite row's own span
+# instead of the sprite's box: the box clear cost 57 lines a pass in the demo. 2026-10-17.
+ifdef R60ROWCLR
+SHCCFLAGS += -DR60_ROWCLR
+endif
+
+# ---- retired 2026-11-17: C1PUNCH and SPRBAKE, the old renderer's hole map and sprite bake; their data objects linked into nothing ----
+# `make ... C1PUNCH=1` = fold 1's hole punch (LOOP29 175/243): sprite
+# pixels of priority < 3 are not written into cells the FG holds as
+# cat-1 (a 40x28 mask from the master's name-table pass), so the MD's
+# plane A HIGH shows the ground over them. Needs CAT1MD + C1NOFB.
+ifdef C1PUNCH
+SHCCFLAGS += -DC1_PUNCH
+SHOBJS += sh_src/cat1hole_data.o
+endif
+
+ifdef SPRBAKE
+SHOBJS += sh_src/sprbake_data.o
+# -DSPR_BAKE is what job 3's compose fast path compiles against, and it
+# is ALSO what puts SPRBAKE into the flag stamp. A link-only flag is
+# invisible to .build_flags, so `make` after `make SPRBAKE=1` said
+# "nothing to be done" and shipped the probe rom back as the baseline —
+# the exact trap .build_flags exists to prevent.
+SHCCFLAGS += -DSPR_BAKE
+endif
+
+# LOOP 17 sprite bake: pre-decoded frames + hash index, .incbin'd by
+# sprbake_data.s. bake_sprites.py re-decodes every baked frame through
+# a port of the LIVE algorithm and compares it against a replay of the
+# baked format at four x positions — so the accuracy gate fails the
+# BUILD, before a rom exists to be judged by eye.
+# (NOT a `&:` grouped target: this is GNU Make 3.81, which has no such
+# thing — it parses `&` as one more TARGET, so a second `&:` rule warns
+# "overriding commands for target `&`" and the two rules fight. The .h
+# is a side effect of the .bin recipe, expressed the 3.81 way.)
+sh_src/sprbake.bin: tools/bake_sprites.py sh_src/sprites.bin \
+                $(wildcard games/$(GAME)/discover/*.csv)
+	@python3 tools/bake_sprites.py
+sh_src/sprbake.h: sh_src/sprbake.bin
+	@:
+sh_src/sprbake_data.o: sh_src/sprbake.bin
+
+# Fold 1's hole map (LOOP29 244): two bits per tilemap cell, from the rom
+# tilemap and the tile art, .incbin'd by cat1hole_data.s under C1PUNCH.
+sh_src/cat1hole.bin: tools/bake_cat1hole.py sh_src/tiles.bin $(GAMEROMS)/prog68k.bin
+	@GAME=$(GAME) python3 tools/bake_cat1hole.py
+sh_src/cat1hole_data.o: sh_src/cat1hole.bin
+
+
+# ==== mk/line.mk: the ship lists as they stood before the 2026-11-18 prune ====
+# ---- SHIPPING BUILDS, both titles (2026-09-05, Mike: "parity builds,
+# a Japanese rom and a US rom as two build outputs") ----
+# SHIP_US is the canonical line Mike accepted on ares as rom/s16_nocat1.32x
+# (docs/handoff/HANDOFF-SESSION4.md): CAT1MD stays OFF. Shipped with CAT1MD=1 for a
+# few hours on 2026-09-07 after the A/B crops passed Mike's eye; his play
+# pass then failed it ("grass feels shimmery", a second palette on the
+# ground band through the beast transformation) — the two-renderer
+# class docs/design/BOSSFIGHT.md records. Screenshots cannot show it; only play can.
+# rom/s16_cat1md_0907.32x (+ .bs1) keeps that build for reference.
+# MDSTATIC=1 joined the line 2026-09-07 late ("ship the fixes"): the
+# STATIC-SCENE arc (docs/design/STATIC-SCENE.md), Mike's pass "stage 1
+# presentation now nearly perfect" + the title regression fixed and
+# arcade-graded (HANDOFF-SESSION8.md 4c). Needs discover/palscenes/
+# palharv_*.txt + *.bs1 for `make tables` to regenerate pal_scenes_md.h. SHIP_JP is the kit baseline
+# for a title whose census-derived tables do not exist yet (TOOLKIT.md):
+# the canon minus SPRBAKE TILECLASS TXTCLASS MDSPR PALSTATIC PALGLOW
+# PENMATCH (see SHIP_JP below). Objects are shared between titles, so
+# `make ship` rebuilds each in turn — SEQUENTIALLY (.NOTPARALLEL: a -j
+# run would interleave two flag sets on one object tree); the roms land
+# side by side:
+#   rom/s16.32x            US  (altbeast)
+#   rom/s16_altbeastj.32x  JP  (altbeastj)
+# SHIPBLITSHIFT: the ship line's slave/master blit split (session 7:
+# `make ship-us SHIPBLITSHIFT=N` — a bare BLITSHIFT=N on the command line
+# loses to the literal in this list inside the sub-make).
+SHIPBLITSHIFT ?= 24
+# SHIPBANDSHIFT / SHIPRG2SHIFT: the slave/master compose row split of the
+# ship line (2026-09-23; a bare BANDSHIFT=N on the command line lost to
+# the literal here, like BLITSHIFT). 36+BS and 184+RS must be multiples of 8.
+SHIPBANDSHIFT ?= 36
+SHIPRG2SHIFT ?= 40
+SHIP_COMMON = MDBGALL=1 NTWRAP=1 SPRTRUNC=1 FBTEXT=1 PAL32=1 FMGATE=1 R60=1 \
+              BANDSHIFT=$(SHIPBANDSHIFT) BLITSKIP=1 DIRTYROW=1 \
+               EDGE42=1 \
+              TILESLIM=1 SLIMCAP=80 FBXECHO=1 BGBOTTOM=1 \
+              ARTTAIL=1 CUTPREFETCH=1
+# TILESLIM=1 SLIMCAP=40 joined the line 2026-09-20 (rom/night/slim21.32x,
+# Mike: "background fixed, and frames feel consistent again"). The slim
+# pipeline: docs/design/SLIM-PIPELINE.md 1b.
+# NOGLOW=1 drops PALGLOW from the ship line: no 68K glow mask and no
+# SH-2 animator, so sets 19-21 are driven by the PALETTE DELTA PATH
+# alone. That is the state the animator hands them to in the transform
+# scene (m_main.c's scene gate), so this build measures the delta path's
+# ability to animate them WITHOUT needing to reach the cutscene -- which
+# the attract never does (LOOP29 275: 5 vints of 3903 outside the normal
+# scene, zero animator yields). Probe only.
+SHIP_US = $(SHIP_COMMON) MDSPR=1 PALSTATIC=1 $(if $(NOGLOW),,PALGLOW=1)
+# JP ships on the SAME line: the census-derived tables are keyed on art
+# the two sets share byte-for-byte (SH-2 folds the JP code/bank layout
+# onto the US images), and the reduced "kit baseline" subset is an
+# untested build (confetti in MAME like everything else — TOOLKIT.md).
+SHIP_JP = $(SHIP_US)
+.PHONY: ship ship-us ship-jp
+.NOTPARALLEL: ship
+ship:
+	$(MAKE) ship-us
+	$(MAKE) ship-jp
+# ---- THE LINE (2026-09-15) ----
+# THE FLAGS bldS WAS BUILT WITH, AS ONE TARGET. `make ship-us` alone is
+# NOT the line and neither is bare `make`: both regenerate .build_flags
+# with a REDUCED -D set, which regenerates md_src/pal_thunks.h and
+# md_src/fmgate_tab.h differently and leaves md_main.c:5329 failing to
+# compile ('md_hold_seen' undeclared). Recovering from that costs a
+# session; `make line` cannot get it wrong.
+#
+# Verify after building: `cmp -l rom/s16.32x rom/night/bldS.32x` must
+# report bytes ONLY in 0x25F0xx (git hash) and 0x3FFFxx (BUILD string).
+# 2026-09-25: the TAGKEEP family (TAGKEEP, PENHOLD, PENREPAINT) LEFT the line with
+# nt1 -- Mike's play pass ("looks great no regressions"), rig 3/3, and TAGKEEP was
+# already falsified for its own purpose. WRAMCODE is still passed explicitly.
+LINE_FLAGS = FBXSTAGE=1 FBXPEND=1 \
+             TEXTCAPMASTER=1 GAMEGATE=1 GAMEGATEWAIT=1 \
+              C1NOFB=1 \
+                MDSREFUSE=1 \
+                TEXTCAPMASK=1 TEXTMASKPKT=1 \
+             TILESMD=1
+ship-us:
+	$(MAKE) GAME=$(GAME) $(SHIP_US)   # was GAME=altbeast: a GAME=goldnaxe candidate built AB (2026-10-29)
+ship-jp:
+	$(MAKE) GAME=altbeastj $(SHIP_JP)
+# `make MDBG=1` = LOOP 11 PIVOT slice 1a: paint a test pattern into MD
+# Plane B and leave the 32X BG rows at pixel 0 (the MD-through value).
+# Answers the one question the whole pivot rests on and has never been
+# tested: does MD video composite through our 32X layer at all?
+ifdef MDBG
+SHCCFLAGS += -DMD_BG
+MDCCFLAGS += -DMD_BG
+endif
+# MDBGFG0=1 = the FULL pivot configuration: BG *and* FG cat-0 off the
+# 32X, which is what section 4 actually proposes. Implies MDBG.
+ifdef MDBGFG0
+SHCCFLAGS += -DMD_BG
+MDCCFLAGS += -DMD_BG
+endif
+# MDBGALL=1 = BG + FG cat-0 off the 32X; TEXT stays on the 32X.
+# MD_BG_TEXT was an UNIMPLEMENTED INTENT (2026-08-14): it compiled out
+# both 32X compose_text sites with a "text to the MD as well" comment,
+# but no MD-side text path was ever built — every MDBGALL build since
+# simply had NO text layer (Mike's "missing HUD": score, health, round
+# text all gone, MAME-confirmed with play_32x). Text costs ~96 patterns
+# on the 32X compose; moving it to the MD Window plane is a real design
+# item (W-position regs, priority vs FG cat-0), tracked in LOOP13.
+# MDBGTEXT=1 re-adds the flag for whoever implements the MD side.
+ifdef MDBGALL
+# PG_STICKY folded into the bundle 2026-08-16: Mike's ares verdict on
+# 652cb5fe was "nearly flawless"; the stale-truth class it fixes is
+# MDBGALL-blocking (LOOP14).
+SHCCFLAGS += -DMD_BG
+MDCCFLAGS += -DMD_BG
+endif
+# `make ... EDGE42=1` (needs NTWRAP R60): ship the two cells beyond each
+# screen edge as an optional pair after the row's span (w1 bit 15) so a
+# column is on the MD plane before it scrolls in; drops the FB cat-1
+# edge fallback under CAT1MD.
+ifdef EDGE42
+SHCCFLAGS += -DEDGE42
+MDCCFLAGS += -DEDGE42
+endif
+# `make SPRTRUNC=1` = LOOP 17: push only the LIVE sprite records. The
+# list is 64 records; the game fills a mean of 12.5 (max 21, measured).
+# Under NT_WRAP every pushed word costs two 32X register accesses, and
+# the DREQ push is 67 of the 68K's ~107-line handler mean — so the dead
+# padding is the single most expensive thing the 68K does.
+# Measured on identical scripted play: handler mean 83.8 -> 65.4,
+# tail 63.3 -> 46.5. ~18 lines/vint of 68K time back.
+#
+# *** MAME CANNOT PIXEL-GATE THIS BUILD. *** Precisely this and nothing
+# wider: MAME does not model partial DREQ landings, so every truncated
+# packet reads landed==0 there and the master correctly skips it — MAME
+# shows FROZEN SPRITES and the parity statics move. The build takes a
+# DIFFERENT CODE PATH in MAME than on hardware, so a diff measures the
+# emulator gap, not the rom. DRQPROBE settled it on ares (233 of 234
+# short pushes read their true length; tools/drq_probe.py).
+# MAME is still honest about everything else on this build — MD-side
+# handler mean and the window/tail split rank fine — and the renderer
+# itself pixel-gates normally if you build WITHOUT SPRTRUNC. Gate the
+# PIXELS on Mike's ares pass, and keep gating the SHIPPING build in
+# MAME as always. (See CLAUDE.md "What MAME is for now": the limit is
+# per-flag and there are exactly two of them.)
+ifdef SPRTRUNC
+SHCCFLAGS += -DSPR_TRUNC
+MDCCFLAGS += -DSPR_TRUNC
+endif
+# `make BLITSKIP=1` = LOOP 18 job 1 (ATTEMPT 2): stop shipping the parts
+# of the frame that are empty. In blit_half, OR the 8 longs of each 32px
+# group (free — the blit already loads them to store them) and skip the
+# 8 stores when the group is zero AND the TARGET BANK already holds zero
+# there. Per-bank per-row 10-bit mask, 896B at 0x3A300.
+# WHY IT PAYS: 80% of the blit is an FB-write bus-stall floor (LOOP 9;
+# cached vs uncached measured 47.34 vs 47.46 us/row, and a DMAC blit was
+# 1.77x SLOWER), so the only lever left is writing fewer bytes. ares
+# measured 62.7% of groups entirely transparent after MDBGALL moved the
+# background to the MD plane — an SDRAM read is ~5x cheaper than an FB
+# write, so the break-even is ~25% skippable.
+# ATTEMPT 1 CORRUPTED AND WAS REVERTED: it sniffed the bank per call as
+# `MARS_VDP_FBCTL & MARS_VDP_FS`, and the k2 flip sits between the k1 and
+# k2 blits with BOTH CPUs blitting around an edge the master owns. Now
+# the master keeps the parity (fb_draw_par, toggled at its own FS write)
+# and publishes it to the slave in blit-command bit 6. Nothing sniffs.
+#
+# GATE IT LIKE THIS — the two halves go to different tools:
+#   PIXELS -> MAME, and MAME is BETTER at this than ares. Build without
+#     SPRTRUNC so the transport is faithful, then diff gameplay frames
+#     against the same build without BLITSKIP. Any difference is a bug;
+#     that is how attempt 1 was caught in one run.
+#   SPEED  -> ares ONLY. MAME charges the ~2.7us instruction issue and
+#     not the ~47us/row stall, so it shows the cost of the test and none
+#     of the saving (attempt 1 measured hmean 65.4 -> 66.1 there).
+ifdef BLITSKIP
+SHCCFLAGS += -DBLIT_SKIP
+endif
+ifdef C1NOFB
+ifndef C1FB
+SHCCFLAGS += -DC1_NOFB
+endif
+endif
+# `make ... MDSREFUSE=1` = LOOP29 190. A tile colour set that is not in
+# the scene's baked table is REFUSED an MD line instead of being handed
+# to the dynamic allocator. 189 measured that pinning MORE sets makes the
+# churn worse, because everything outside the table still goes dynamic
+# and the lines fill up. Needs MDSTATIC. Refused cells currently render
+# as backdrop -- the framebuffer fallback for BG/FG-cat0 does not exist
+# yet -- so this is a measurement first: read mdalloc [30] (refusals)
+# against the churn, and look at a frame.
+ifdef MDSREFUSE
+SHCCFLAGS += -DMDS_REFUSE
+endif
+# `make ... ARTTAIL=1` = tile art rides along in every cell chunk (the
+# scroll-in pop-in: art used to wait for a tile chunk, phase 0 of the
+# 9-window rotation). Both CPUs.
+ifdef ARTTAIL
+SHCCFLAGS += -DART_TAIL
+MDCCFLAGS += -DART_TAIL
+endif
+# BGBOTTOM=1 = 2026-09-21: the BG bottom-band backstop (2026-08-25) blanks
+# a BG cell in view rows 24-27 only where the FG tile over it is fully
+# OPAQUE; level 2's foreground has holes there and the arcade shows the
+# floor through them (black cells around the rocks).
+ifdef BGBOTTOM
+SHCCFLAGS += -DBG_BOTTOM_HOLES
+endif
+# CUTPREFETCH=1 = 2026-09-22: on the cut bit, before the game switches to
+# pages 10/11, claim free slot ways for the cut's tiles from the staging
+# tile RAM and ship their art under scene 9's table (bit 30 of md_tag),
+# so the switch finds its art resident (LESSONS "cut+10 is already the
+# switch": ~800 new tiles at the switch = the transition).
+ifdef CUTPREFETCH
+SHCCFLAGS += -DCUT_PREFETCH
+endif
+# PALGLOW=1 = PALSTATIC v2 GLOW BAKE, the real thing: the 68K mask
+# (as GLOWMASK) PLUS the SH-2 animator (tools/glow_bake.py ->
+# sh_src/glow_tab.h) playing the captured glow rules at 60Hz vint =
+# the arcade's own rate (the game's updates are logic-clocked and
+# stutter at our 73% 68K). Landing-carried glow blocks pause the
+# animator (fade storms, heals); it re-seeds from live PAL_SH.
+# Needs PALSTATIC=1 (scene loads must pause/re-seed it) and
+# TILECLASS=1 (include site).
+ifdef PALGLOW
+ifndef PALSTATIC
+$(error PALGLOW rides the PALSTATIC scene machinery - add PALSTATIC=1)
+endif
+SHCCFLAGS += -DGLOW_ANIM
+endif
+
+# ==== TILESMD / NOTILESMD, removed 2026-11-18: the MD tile blob left the cart under r60 ====
+# `make ... TILESMD=1` = 2026-09-17. Every tile is baked to MD 4bpp with
+# its round's pen map already applied (tools/bake_tiles_md.py), so
+# md_emit_art becomes a 32-byte copy instead of 64 ROM reads + 64 table
+# lookups + 32 writes per tile per ship. Proven byte-identical: 941/941
+# live VRAM slots re-emitted through the tool's port of the C loop.
+# 425KB into the measured 593KB free gap at 0x263C00 (mars.ld places it
+# explicitly and asserts on overrun).
+# NOTILESMD=1 drops it again, the way NOSPRBAKE drops the sprite blob. The PORTFULL
+# probe needs it: the blob is 519 KB and .tilesmd's load address is FIXED at
+# 0x26A000, so .ramtext's ROM image -- which follows .data, and therefore moves with
+# every byte of .text -- runs into it. Measured 2026-10-01: the port's generated unit
+# plus the 398 register thunks pushed .ramtext 0x77B past 0x26A000 and the link
+# failed with ".ramtext ROM image reached .tilesmd". Moving .tilesmd instead would
+# mean changing the four hardcoded 0x26A000 references in md_src/md_main.c; dropping
+# a blob this probe never reads costs nothing.
+ifdef TILESMD
+ifndef NOTILESMD
+SHCCFLAGS  += -DTILES_MD
+SHASFLAGS  += --defsym TILES_MD=1
+SHOBJS_EXTRA += sh_src/tiles_md_data.o
+endif
+endif

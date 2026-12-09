@@ -1,83 +1,18 @@
 # The shipping line: the flag lists, the out-of-tree port build, `make candidate`,
 # `make release-rom` and the gates (check-demo, parity).
 # Part of the top-level Makefile; included, never run on its own.
-# ---- SHIPPING BUILDS, both titles (2026-09-05, Mike: "parity builds,
-# a Japanese rom and a US rom as two build outputs") ----
-# SHIP_US is the canonical line Mike accepted on ares as rom/s16_nocat1.32x
-# (docs/handoff/HANDOFF-SESSION4.md): CAT1MD stays OFF. Shipped with CAT1MD=1 for a
-# few hours on 2026-09-07 after the A/B crops passed Mike's eye; his play
-# pass then failed it ("grass feels shimmery", a second palette on the
-# ground band through the beast transformation) — the two-renderer
-# class docs/design/BOSSFIGHT.md records. Screenshots cannot show it; only play can.
-# rom/s16_cat1md_0907.32x (+ .bs1) keeps that build for reference.
-# MDSTATIC=1 joined the line 2026-09-07 late ("ship the fixes"): the
-# STATIC-SCENE arc (docs/design/STATIC-SCENE.md), Mike's pass "stage 1
-# presentation now nearly perfect" + the title regression fixed and
-# arcade-graded (HANDOFF-SESSION8.md 4c). Needs discover/palscenes/
-# palharv_*.txt + *.bs1 for `make tables` to regenerate pal_scenes_md.h. SHIP_JP is the kit baseline
-# for a title whose census-derived tables do not exist yet (TOOLKIT.md):
-# the canon minus SPRBAKE TILECLASS TXTCLASS MDSPR PALSTATIC PALGLOW
-# PENMATCH (see SHIP_JP below). Objects are shared between titles, so
-# `make ship` rebuilds each in turn — SEQUENTIALLY (.NOTPARALLEL: a -j
-# run would interleave two flag sets on one object tree); the roms land
-# side by side:
-#   rom/s16.32x            US  (altbeast)
-#   rom/s16_altbeastj.32x  JP  (altbeastj)
-# SHIPBLITSHIFT: the ship line's slave/master blit split (session 7:
-# `make ship-us SHIPBLITSHIFT=N` — a bare BLITSHIFT=N on the command line
-# loses to the literal in this list inside the sub-make).
-SHIPBLITSHIFT ?= 24
-# SHIPBANDSHIFT / SHIPRG2SHIFT: the slave/master compose row split of the
-# ship line (2026-09-23; a bare BANDSHIFT=N on the command line lost to
-# the literal here, like BLITSHIFT). 36+BS and 184+RS must be multiples of 8.
-SHIPBANDSHIFT ?= 36
-SHIPRG2SHIFT ?= 40
-SHIP_COMMON = MDBGALL=1 NTWRAP=1 SPRTRUNC=1 FBTEXT=1 PAL32=1 FMGATE=1 R60=1 \
-              BANDSHIFT=$(SHIPBANDSHIFT) BLITSKIP=1 DIRTYROW=1 \
-                ROWDEFER=1 \
-               EDGE42=1 \
-              TILESLIM=1 SLIMCAP=80 FBXECHO=1 BGBOTTOM=1 \
-              ARTTAIL=1 CUTPREFETCH=1
-# TILESLIM=1 SLIMCAP=40 joined the line 2026-09-20 (rom/night/slim21.32x,
-# Mike: "background fixed, and frames feel consistent again"). The slim
-# pipeline: docs/design/SLIM-PIPELINE.md 1b.
-# NOGLOW=1 drops PALGLOW from the ship line: no 68K glow mask and no
-# SH-2 animator, so sets 19-21 are driven by the PALETTE DELTA PATH
-# alone. That is the state the animator hands them to in the transform
-# scene (m_main.c's scene gate), so this build measures the delta path's
-# ability to animate them WITHOUT needing to reach the cutscene -- which
-# the attract never does (LOOP29 275: 5 vints of 3903 outside the normal
-# scene, zero animator yields). Probe only.
-SHIP_US = $(SHIP_COMMON) $(if $(NOSPRBAKE),,SPRBAKE=1) MDSPR=1 PALSTATIC=1 $(if $(NOGLOW),,PALGLOW=1) MDSTATIC=1
-# JP ships on the SAME line: the census-derived tables are keyed on art
-# the two sets share byte-for-byte (SH-2 folds the JP code/bank layout
-# onto the US images), and the reduced "kit baseline" subset is an
-# untested build (confetti in MAME like everything else — TOOLKIT.md).
-SHIP_JP = $(SHIP_US)
-.PHONY: ship ship-us ship-jp
-.NOTPARALLEL: ship
-ship:
-	$(MAKE) ship-us
-	$(MAKE) ship-jp
-# ---- THE LINE (2026-09-15) ----
-# THE FLAGS bldS WAS BUILT WITH, AS ONE TARGET. `make ship-us` alone is
-# NOT the line and neither is bare `make`: both regenerate .build_flags
-# with a REDUCED -D set, which regenerates md_src/pal_thunks.h and
-# md_src/fmgate_tab.h differently and leaves md_main.c:5329 failing to
-# compile ('md_hold_seen' undeclared). Recovering from that costs a
-# session; `make line` cannot get it wrong.
-#
-# Verify after building: `cmp -l rom/s16.32x rom/night/bldS.32x` must
-# report bytes ONLY in 0x25F0xx (git hash) and 0x3FFFxx (BUILD string).
-# 2026-09-25: the TAGKEEP family (TAGKEEP, PENHOLD, PENREPAINT) LEFT the line with
-# nt1 -- Mike's play pass ("looks great no regressions"), rig 3/3, and TAGKEEP was
-# already falsified for its own purpose. WRAMCODE is still passed explicitly.
-LINE_FLAGS = FBXSTAGE=1 FBXPEND=1 \
-             TEXTCAPMASTER=1 GAMEGATE=1 GAMEGATEWAIT=1 \
-              C1NOFB=1 C1PUNCH=1 \
-                MDSREFUSE=1 \
-                TEXTCAPMASK=1 TEXTMASKPKT=1 \
-             TILESMD=1
+# ---- THE LINE'S BASE FLAGS ----
+# One list. Every rom is `make candidate`, which builds this list plus PORT_FLAGS plus
+# CANDIDATE_FLAGS and CANDIDATE_LINE (below) out of tree. These fourteen are what is left of
+# the 68K-side options the port's Mega Drive program (md_src/md_main.c) still compiles with;
+# each one either fails the build or changes the rom when it is removed.
+# Pruned 2026-11-18 by removing every flag singly, building, and comparing the rom byte for
+# byte (tools/romcmp.py): 19 flags left with the rom identical. The lists as they stood, with
+# their history, are in docs/history/retired-flags.Makefile.
+LINE_FLAGS = R60=1 NTWRAP=1 FBTEXT=1 PAL32=1 FMGATE=1 \
+             PARTBHOOK=1 MDSPR=1 PALSTATIC=1 \
+             FBXSTAGE=1 FBXPEND=1 FBXECHO=1 \
+             GAMEGATE=1 TEXTCAPMASK=1
 # HOST-SIDE GATE, no emulator and no rig: does the SH-2's mdp_quant still agree
 # with the baker that generates its tables? Two implementations of one function
 # in two languages, and when they drift the symptom is pink trees, not a crash.
@@ -95,7 +30,7 @@ quantcheck:
 
 .PHONY: line
 line:
-	$(MAKE) ship-us $(LINE_FLAGS)
+	$(MAKE) GAME=$(GAME) $(LINE_FLAGS)
 
 # THE PORT BUILDS OUT OF TREE. `make port` runs this same Makefile inside build/port/,
 # a shadow of the source tree (tools/shadow_tree.sh: real directories, per-file
@@ -106,16 +41,16 @@ line:
 # ATTRACT FULLY STATIC (2026-10-10): two tables keyed on 0xFFF022, the demo half on four
 # lines (the sprite line is measured free in the demos -- tools/mdspr_census.py, 0 claims
 # over 86 frames) and the static half on three.
-PORT_FLAGS = NOSPRBAKE=1 PORTFULL=1 PORTMAIN=1 PORTOS=1 NOGAMEHIGH=1 PORTVIDEO=1 \
+PORT_FLAGS = PORTFULL=1 PORTMAIN=1 PORTOS=1 NOGAMEHIGH=1 PORTVIDEO=1 \
 	PORTPLAY=1 PORTBOOT=1 PORTCORO=1 \
-	MDATTRACTSPLIT=1 MDLINES4=1 MDSPROFF=1 PORTTILEDIRTY=1 \
+	MDATTRACTSPLIT=1 PORTTILEDIRTY=1 \
 	$(R60_LINE_FLAGS)
 # THE R60 RENDERER'S LINE (2026-10-16, sw121, Mike's office-PVM pass): a plain `make port`
 # builds it. Every sw-rom since 2026-10-14 passed these through PORT_EXTRA by hand; a
 # plain `make port` built the deleted renderer's path instead. Probe flags still go in
 # PORT_EXTRA on top.
 R60_LINE_FLAGS = R60NEW=1 GOVERNOR=1 R60SLAVEWIN=1 \
-	 PALFIRST=1 R60TEXT=1 R60RECTCLR=1
+	PALFIRST=1 R60TEXT=1 R60RECTCLR=1
 PORT_DIR = build/port
 # A PROBE BUILD IS NAMED, AND IT IS NEVER s16.32x. PORT_EXTRA roms used to land on
 # build/port/rom/s16.32x -- the same path the gate measures and the same path `make port`
@@ -167,7 +102,8 @@ sh_src/port_l2.o: SHCCFLAGS += -Igames/$(GAME)
 
 port: romset
 	GAME=$(GAME) tools/shadow_tree.sh $(PORT_DIR)
-	$(MAKE) -C $(PORT_DIR) line $(PORT_FLAGS) $(PORT_EXTRA) ARTBAKE_CORPUS=$(abspath $(GAME_ART_CORPUS))
+	$(MAKE) -C $(PORT_DIR) line $(PORT_FLAGS) $(PORT_EXTRA) ARTBAKE_CORPUS=$(abspath $(GAME_ART_CORPUS)) \
+	  SOUND_PAGE_MUSIC=$(abspath sndtest/md/render_music_psg.h) SOUND_PAGE_MAP=$(abspath sndtest/md/sndmap_data.h)
 ifeq ($(PORT_SLUG),)
 	@ls -l $(PORT_DIR)/rom/s16.32x
 else
@@ -191,10 +127,10 @@ endif
 # rom read as "input not wired". Every rom handed to Mike comes from this target.
 #   make candidate NAME=sw268            -> build/port/rom/sw268.32x
 #   make candidate NAME=x EXTRA="FOO=1"  -> the candidate plus a probe flag
-CANDIDATE_FLAGS = R60PLOT5=1 R60ROWCLR=1 \
-	 R60KEEPSPR=1 R60EMPTYPKT=1 R60PRIO=1 \
-	  R60IDLECONSUME=1 R60LIVEPAD=1 R60FRONTEND=1 NOTILESMD=1 \
-	R60SPEECH=1 R60SFX=1 R60CUTPF=1 R60PALMAP=1 R60ZOOMFAST=1 R60ROWFAST=1 PORTHOT2=1 CARTMB=4
+CANDIDATE_FLAGS = R60PLOT5=1 \
+	R60KEEPSPR=1 R60EMPTYPKT=1 R60PRIO=1 \
+	R60IDLECONSUME=1 R60LIVEPAD=1 R60FRONTEND=1 \
+	R60SPEECH=1 R60SFX=1 R60CUTPF=1 R60PALMAP=1 R60ZOOMFAST=1 PORTHOT2=1 CARTMB=4
 # THE SHIPPING LINE IN ONE PLACE (2026-11-16). The source was stripped down to this option
 # set, so it is the only configuration that builds: `make candidate`, `make check-demo`
 # and `make release-rom` all use it, and tools/build_line.sh is a wrapper around candidate.
@@ -206,27 +142,32 @@ CANDIDATE_FLAGS = R60PLOT5=1 R60ROWCLR=1 \
 # The hot-function list for this line is tools/hot_set_macro.txt.
 LINE_INPUTS ?= build/line-inputs
 LINE_MACROS ?= $(LINE_INPUTS)/sprite_macros.mc1
+LINE_MACROS2 ?= $(LINE_INPUTS)/sprite_macros_phase2.mc1
 # the capture sprite_macros.mc1 is packed from; when it is present the build packs the blob
 # itself (the R60MACROCAPTURE rule). Game data, so it is not in git either.
 LINE_MACRO_CAPTURE ?= $(LINE_INPUTS)/sprite_watch.csv.gz
 # With neither file the rom is built without macro packets: same picture, every sprite
 # drawn the ordinary way (the packets measured +8 presented frames in 7,201).
 LINE_HAS_MACROS = $(if $(NOMACROS),,$(wildcard $(LINE_MACROS) $(LINE_MACRO_CAPTURE)))
+LINE_HAS_MACROS2 = $(if $(and $(LINE_HAS_MACROS),$(wildcard $(LINE_MACROS2))),1,)
 LINE_LAUNCHER ?= $(LINE_INPUTS)/launcher_payload.bin
 LINE_HOT_SET ?= $(GAME_HOT_SET)
 LINE_ATLAS = build/graphics/$(GAME)/$(GAME_ZOOM_ATLAS).zb1
 LINE_NOLAUNCHER = $(or $(NOLAUNCHER),$(findstring NOLAUNCHER=1,$(EXTRA)))
-CANDIDATE_LINE = CARTSSF=1 R60SOUND=1 R60PSGMUSIC=1 R60SOUNDCOMPACT=1 \
-	R60SPANCAP=1536 R60TXTPOOLHYB=1 R60BAKEART=1 R60BAKEPAGES=1 R60PUNCHTHRU=1 R60SPRPREP=1 \
+LINE_COMPAT = $(filter CARTFLAT=1,$(EXTRA))
+LINE_MAPPER = CARTSSF=1 R60BAKEPAGES=1 R60COMPACTPAGES=1 R60SOUNDPAGES=1 R60PAGEPACK2=1 \
+	$(if $(LINE_HAS_MACROS),R60MACROPACKETS=$(abspath $(LINE_MACROS))) \
+	$(if $(LINE_HAS_MACROS2),R60MACROPACKETS2=$(abspath $(LINE_MACROS2))) \
+	$(if $(and $(LINE_HAS_MACROS),$(wildcard $(LINE_MACRO_CAPTURE))),R60MACROCAPTURE=$(abspath $(LINE_MACRO_CAPTURE)) R60MACROKEY=$(GAME_MACRO_KEY)) \
+	$(if $(LINE_NOLAUNCHER),,LAUNCHER=1 LAUNCHER_PAYLOAD=$(abspath $(LINE_LAUNCHER)))
+CANDIDATE_LINE = $(if $(LINE_COMPAT),,$(LINE_MAPPER)) R60SOUND=1 R60PSGMUSIC=1 R60SOUNDCOMPACT=1 \
+	R60SPANCAP=1536 R60TXTPOOLHYB=1 R60BAKEART=1 R60PUNCHTHRU=1 R60SPRPREP=1 R60TILEDEDUP=1 \
 	R60SPRPREP2=1 R60SPRPREP2S=256 R60SPRPREP2H=24 \
 	R60SPANPROGRESS=1 R60TILEBATCH=1 R60WORKSET=1 \
 	R60WORKSETATLAS=$(abspath $(LINE_ATLAS)) R60WORKSETPOSES=$(abspath games/$(GAME)/graphics/$(GAME_WORKSET_POSES)) \
 	 R60ZOOMRUN=1 R60WORKSETCODE=4096 \
 	R60MACROPROBE=1 R60MACROLIVE=1 R60MACROLIVEDRAW=1 \
-	$(if $(LINE_HAS_MACROS),R60MACROPACKETS=$(abspath $(LINE_MACROS))) \
-	$(if $(and $(LINE_HAS_MACROS),$(wildcard $(LINE_MACRO_CAPTURE))),R60MACROCAPTURE=$(abspath $(LINE_MACRO_CAPTURE)) R60MACROKEY=$(GAME_MACRO_KEY)) \
-	HOT_SET=$(abspath $(LINE_HOT_SET)) \
-	$(if $(LINE_NOLAUNCHER),,LAUNCHER=1 LAUNCHER_PAYLOAD=$(abspath $(LINE_LAUNCHER)))
+	HOT_SET=$(abspath $(LINE_HOT_SET))
 CANDIDATE_ALL = $(CANDIDATE_FLAGS) $(CANDIDATE_LINE) $(EXTRA)
 # the scaled-pose atlas the working-set page is baked from; rebuilt every time, it is cheap
 .PHONY: line-atlas
@@ -247,7 +188,7 @@ sound-inputs:
 # present. Proven 2026-11-16: from the rips alone it reproduces the accepted header and
 # sh_src/sound.bin byte for byte.
 music-inputs:
-	@[ -s sndtest/md/render_music_psg.h ] || [ -s sh_src/sound.bin ] || { \
+	@[ -s sndtest/md/render_music_psg.h ] || { \
 	  test -d "$(SNDAUDIO)" || { echo "music-inputs: no $(SNDAUDIO) -- unpack the music pack there: $(GAME_SND_PACK_NAME)"; exit 2; }; \
 	  for p in $(SNDMAP); do c=$${p%%=*}; f=$${p#*=}; \
 	    [ -s $(PSG_BAKE)/$${c}_psg.json ] || python3 tools/psg_bake.py --vgz "$(SNDAUDIO)/$$f" --cmd $$c --out $(PSG_BAKE) || exit 2; done; \
@@ -265,8 +206,8 @@ release-rom:
 .PHONY: release-rom
 candidate: release-check sound-inputs music-inputs art-corpus sh_src/speech.bin sh_src/sfx.bin line-atlas
 	@test -n "$(NAME)" || { echo "make candidate NAME=<rom name>"; exit 2; }
-	@test -n "$(LINE_HAS_MACROS)" || echo "candidate: no $(LINE_MACROS) and no capture -- building without the sprite macro packets"
-	@for f in $(LINE_HOT_SET) $(if $(LINE_NOLAUNCHER),,$(LINE_LAUNCHER)); do \
+	@test -n "$(or $(LINE_COMPAT),$(LINE_HAS_MACROS))" || echo "candidate: no $(LINE_MACROS) and no capture -- building without the sprite macro packets"
+	@for f in $(LINE_HOT_SET) $(if $(or $(LINE_NOLAUNCHER),$(LINE_COMPAT)),,$(LINE_LAUNCHER)); do \
 	  test -s $$f || { echo "candidate: $$f is missing -- the line needs it (see THE SHIPPING LINE in the Makefile)."; exit 2; }; done
 	@# THE SOUND BANKS ARE SEGA-DERIVED AND GITIGNORED: a tree without them links EMPTY
 	@# .sounddata/.sfxdata and the rom loops a sound re-init with no effects or speech
@@ -375,8 +316,3 @@ goldnaxe-oracle-check:
 	rm -rf build/goldnaxe-oracle
 	python3 tests/goldnaxe/oracle.py build build/goldnaxe-oracle
 	python3 tests/goldnaxe/oracle.py check tests/goldnaxe/arcade build/goldnaxe-oracle
-
-ship-us:
-	$(MAKE) GAME=$(GAME) $(SHIP_US)   # was GAME=altbeast: a GAME=goldnaxe candidate built AB (2026-10-29)
-ship-jp:
-	$(MAKE) GAME=altbeastj $(SHIP_JP)

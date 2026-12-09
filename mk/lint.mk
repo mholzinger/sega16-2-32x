@@ -5,20 +5,17 @@
 # `make -n` is not usable for this (LESSONS "make -n REWRITES
 # .build_flags"), and neither is this: the FLAGSTAMP `$(shell ...)` above
 # runs at PARSE time on every invocation, so any make rewrites the stamp.
-# tools/lint.sh saves and restores it around these targets. The recursion
-# mirrors `line:` -> `ship-us:` exactly so the two cannot drift.
-.PHONY: print-defs line-defs shipus-defs lint lint-generic lint-32x
+# tools/lint.sh saves and restores it around these targets.
+.PHONY: print-defs line-defs candidate-defs lint lint-generic lint-32x diag
 print-defs:
 	@echo "MD $(MDCCFLAGS)"
 	@echo "SH $(SHCCFLAGS)"
-shipus-defs:
-	@$(MAKE) --no-print-directory GAME=$(GAME) $(SHIP_US) print-defs
+# the base list alone: not a configuration anything ships
 line-defs:
-	@$(MAKE) --no-print-directory $(LINE_FLAGS) shipus-defs
-# THE SHIPPING SET since the port (2026-10-29): `make candidate` = line + PORT_FLAGS +
-# CANDIDATE_FLAGS. line-defs alone is the September 68K-shim line, which nothing ships.
+	@$(MAKE) --no-print-directory GAME=$(GAME) $(LINE_FLAGS) print-defs
+# THE SHIPPING SET: what `make candidate` compiles with
 candidate-defs:
-	@$(MAKE) --no-print-directory $(LINE_FLAGS) $(PORT_FLAGS) $(CANDIDATE_FLAGS) shipus-defs
+	@$(MAKE) --no-print-directory GAME=$(GAME) $(LINE_FLAGS) $(PORT_FLAGS) $(CANDIDATE_ALL) print-defs
 
 # `make lint` = the whole health gate. See tools/lint.sh.
 lint:
@@ -28,15 +25,8 @@ lint-generic:
 lint-32x:
 	@tools/lint.sh --32x
 
-# The blob's cart address lives in TWO files: the AT() in sh_src/mars.ld
-# and the 68K's recompute in md_src/md_main.c. A silent mismatch makes
-# the 68K fetch gap fill and render garbage a long way from its cause,
-# which is exactly how .tilesmd's missing "a" flag cost an evening.
-#
-# AT THE END OF THE FILE ON PURPOSE. Defined up among the flag blocks it
-# became the FIRST target in the Makefile and therefore the DEFAULT
-# GOAL, so a plain `make` ran the check and built no rom at all -- which
-# is how it broke `make line` the moment it was added.
-.PHONY: tilesmd-addr
-tilesmd-addr:
-	@python3 tools/check_tilesmd_addr.py
+
+# Every host diagnostic in tests/diagnostics (no emulator, no rom, no rig): pass / fail / known stale.
+.PHONY: diag
+diag:
+	@python3 tests/diagnostics/run_all.py

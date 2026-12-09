@@ -16,36 +16,6 @@ endif
 # blit phase -- the stale band that reads as green tearing.
 # Falsifier: blit skips must fall well below 26.6% of cycles on a LONG
 # ares state, with parity statics unmoved.
-# `make MDBG=1` = LOOP 11 PIVOT slice 1a: paint a test pattern into MD
-# Plane B and leave the 32X BG rows at pixel 0 (the MD-through value).
-# Answers the one question the whole pivot rests on and has never been
-# tested: does MD video composite through our 32X layer at all?
-ifdef MDBG
-SHCCFLAGS += -DMD_BG
-MDCCFLAGS += -DMD_BG
-endif
-# MDBGFG0=1 = the FULL pivot configuration: BG *and* FG cat-0 off the
-# 32X, which is what section 4 actually proposes. Implies MDBG.
-ifdef MDBGFG0
-SHCCFLAGS += -DMD_BG -DMD_BG_FG0
-MDCCFLAGS += -DMD_BG
-endif
-# MDBGALL=1 = BG + FG cat-0 off the 32X; TEXT stays on the 32X.
-# MD_BG_TEXT was an UNIMPLEMENTED INTENT (2026-08-14): it compiled out
-# both 32X compose_text sites with a "text to the MD as well" comment,
-# but no MD-side text path was ever built — every MDBGALL build since
-# simply had NO text layer (Mike's "missing HUD": score, health, round
-# text all gone, MAME-confirmed with play_32x). Text costs ~96 patterns
-# on the 32X compose; moving it to the MD Window plane is a real design
-# item (W-position regs, priority vs FG cat-0), tracked in LOOP13.
-# MDBGTEXT=1 re-adds the flag for whoever implements the MD side.
-ifdef MDBGALL
-# PG_STICKY folded into the bundle 2026-08-16: Mike's ares verdict on
-# 652cb5fe was "nearly flawless"; the stale-truth class it fixes is
-# MDBGALL-blocking (LOOP14).
-SHCCFLAGS += -DMD_BG -DMD_BG_FG0 -DPG_STICKY
-MDCCFLAGS += -DMD_BG
-endif
 # `make NTWRAP=1` = LOOP 15 wrap protocol, PHASE A (display math only,
 # bandwidth-neutral): cells land at wrapped 64x32 plane positions with
 # per-row placement headers; the MD switches to cell-strip hscroll
@@ -60,14 +30,6 @@ ifdef NTWRAP
 SHCCFLAGS += -DNT_WRAP
 MDCCFLAGS += -DNT_WRAP
 endif
-# `make ... EDGE42=1` (needs NTWRAP R60): ship the two cells beyond each
-# screen edge as an optional pair after the row's span (w1 bit 15) so a
-# column is on the MD plane before it scrolls in; drops the FB cat-1
-# edge fallback under CAT1MD.
-ifdef EDGE42
-SHCCFLAGS += -DEDGE42
-MDCCFLAGS += -DEDGE42
-endif
 # `make WIN2=1` = LOOP 16 step 2: the 2-window cycle. The MD posts
 # k1,k2 then one IDLE vint (the game keeps it whole); all three bands
 # launch at k2 from ONE snapshot (implies SNAP1); blits regroup
@@ -77,8 +39,8 @@ endif
 # DRQR[7], cadence), then parity anatomy, then Mike (speed + text
 # freshness + the cycling logo + tearing).
 ifdef WIN2
-SHCCFLAGS += -DSNAP_ONE -DWIN_TWO
-MDCCFLAGS += -DSNAP_ONE -DWIN_TWO
+SHCCFLAGS += -DWIN_TWO
+MDCCFLAGS += -DWIN_TWO
 endif
 # `make ... K2FREE=1` = LOOP 24 step 2: the 68K k2 SPIN DIES. The k2
 # shim posts and returns (~5 lines vs 68.2 measured on Y); the SH-2
@@ -137,7 +99,7 @@ endif
 # supersedes their packet paths with the R60 family. MD side: the R60
 # shim replaces the whole window/cadence block; only FM_GATE (from
 # FMGATE=1 in the canonical line) is needed there.
-SHCCFLAGS += -DR60 -DK2_FREE -DVISR_FLIP -DSNAP_ONE -DWIN_TWO -DCUT_30
+SHCCFLAGS += -DR60 -DK2_FREE -DVISR_FLIP -DWIN_TWO
 MDCCFLAGS += -DR60
 endif
 # `make ... VISRFLIP=1` = LOOP 24 ISR-cost probe: the master enables its
@@ -209,45 +171,16 @@ endif
 # copies it into SPR_LAND in its window body — same bytes, same layout,
 # the whole harvest downstream unchanged. Not a probe: this is the
 # candidate ship route.
-# CARTDMAPROBE=1 = 2026-09-17. THE GATE on the architectural shift: can
-# the MD VDP DMA straight out of CART ROM into VRAM while we hold RV=1?
-# Every vint it DMAs 16 words from the baked blob at cart 0x264140 into
-# VRAM 0xF800 -- free (SAT 0xF000+512B, planes 0xC000/0xE000, tile slots
-# stop at 0xB000) and read by nothing, so it cannot move a pixel.
-# NO WRAM reporting on purpose: the first cut reported to 0xFFA260 and
-# read back garbage, because the 0xFFA200 ring and the 48-word CRAM
-# shadow at 0xFFA1C0 both cover it (and already overlap each other).
-# VERIFY EXTERNALLY: dump "VDP VRAM" and compare 0xF800..0xF820 against
-# sh_src/tiles_md.bin offset 0x540 (357A AC77 35AA 7C75 ...). Equal =
-# CART DMA WORKS. All zero = the DMA did nothing. Needs TILESMD=1.
-# `make ... TILESLIM=1` = 2026-09-19, docs/design/SLIM-PIPELINE.md.
-# The SH-2 stops shipping tile PIXELS and ships a 2-WORD record instead;
-# the 68K fetches the art from cart through the 0x900000 bank window and
-# writes it to VRAM. cart -> 68K -> VRAM is TWO payload copies against
-# the three the FB route costs, and 688 packet words then hold ~344
-# records instead of ~40 -- the packet is the throughput wall (MDBATCH 96
-# collapses), and throughput is residency, which is the black tiles.
-# Needs TILESMD=1: it reads the baked blob. VDP DMA from cart is BLOCKED
-# (measured, ares + FPGA, control-gated) so port writes are the only way.
-ifdef TILESLIM
-SHCCFLAGS += -DTILE_SLIM
-MDCCFLAGS += -DTILE_SLIM
+# `make ... PARTBHOOK=1` = md_start.s calls the C hook partb_hook() at the top of
+# fmgate_partb: after the game's IRQ4 has returned, before FM is raised. The frame-sequence
+# echo (FBXECHO) runs there. Was TILESLIM until 2026-11-18, when the 68K cart-art reader it
+# also switched on was removed (docs/design/SLIM-PIPELINE.md is that reader's history).
+ifdef PARTBHOOK
 MDASFLAGS += -Wa,--defsym,PARTB_HOOK=1
 endif
 # `make line PALFIRST=1` = BG palette DMA at the consume's top (2026-09-20)
 ifdef PALFIRST
 MDCCFLAGS += -DPAL_FIRST
-endif
-# `make ... TILESLIM=1 SLIMCAP=N` = tiles the 68K fetches per vint.
-# The uncapped slim build (up to 40) black-screens on the FPGA and
-# renders fine in ares; BANKPOKE proved the bank switch innocent, so it
-# is VOLUME -- 40 VDP address setups and 640 scattered cart reads a
-# vint, against mdspr_upload's 512 reads in ONE contiguous run through
-# ONE address setup. ares cannot see adapter wait states, so the rig
-# decides: raise N until the screen dies and that is the budget.
-ifdef SLIMCAP
-MDCCFLAGS += -DSLIM_CAP=$(SLIMCAP)
-SHCCFLAGS += -DSLIM_CAP=$(SLIMCAP)   # the emitter caps records per packet at the 68K's per-vint fetch
 endif
 # TEXTCAPMASK=1 = LOOP29 147. The game's text writers mark the 4-row
 # group they write (patch_game.py TXTMASK, WRAM byte 0xFFA1A6); the shim
@@ -259,7 +192,6 @@ endif
 # instead of 928. On the FPGA the full capture was the largest term
 # past the guard (144).
 ifdef TEXTCAPMASK
-SHCCFLAGS += -DTEXTCAP_MASK
 MDCCFLAGS += -DTXT_MASK
 endif
 # TEXTMASKPKT=1 = NOTES 63 / LOOP29 269. TEXTCAPMASK's mask, carried in
@@ -271,8 +203,7 @@ endif
 # means FULL capture -- the failure direction is slow-and-right, never
 # fast-and-wrong. Needs FBXPORT (the packet half is the carrier).
 ifdef TEXTMASKPKT
-SHCCFLAGS += -DTEXTCAP_MASK -DTXT_MASK_PKT
-MDCCFLAGS += -DTXT_MASK -DTXT_MASK_PKT
+MDCCFLAGS += -DTXT_MASK
 endif
 # `make ... BOOTFLIPRATE=1 TAILCENSUS=1` = NOTES 49 / LOOP29 260: the 68K's
 # IRQ4 tail split in lines (entry->A, batch A, batch B, pump, blast,
@@ -280,14 +211,6 @@ endif
 # no idle. The GAMEGATE thunk stamps the frame-done V (patch_game.py).
 ifdef TAILCENSUS
 export TAILCENSUS
-endif
-# `make ... C1PUNCH=1` = fold 1's hole punch (LOOP29 175/243): sprite
-# pixels of priority < 3 are not written into cells the FG holds as
-# cat-1 (a 40x28 mask from the master's name-table pass), so the MD's
-# plane A HIGH shows the ground over them. Needs CAT1MD + C1NOFB.
-ifdef C1PUNCH
-SHCCFLAGS += -DC1_PUNCH
-SHOBJS += sh_src/cat1hole_data.o
 endif
 # `make ... PORTHOT=1` = THE HOT SET TO SDRAM (2026-10-13). Measured on the line: the master
 # spends 267,550 cyc/vint cart-resident at CPI 3.06, and the hottest game functions run at
@@ -422,6 +345,23 @@ CART_HI    = 16\#600000
 PORTROM_BASE = 0x02400000
 endif
 SHLDFLAGS  = -T $(LDSCRIPT) -nostdlib
+# The compatibility ROM keeps the compact low-ROM layout and a fixed slot 7.
+# The regular 32X header and the absence of CART_SSF select a linear cartridge.
+ifdef CARTFLAT
+ifneq ($(CARTFLAT):$(CARTMB),1:4)
+$(error CARTFLAT requires CARTFLAT=1 and CARTMB=4)
+endif
+ifneq ($(strip $(CARTSSF)$(LAUNCHER)$(R60BAKEPAGES)$(R60SOUNDPAGES)$(R60MACROPACKETS2)),)
+$(error CARTFLAT conflicts with banked assets and the launcher)
+endif
+$(foreach f,R60SOUND R60TILEDEDUP R60WORKSETCODE,$(if $($(f)),,$(error CARTFLAT requires $(f))))
+LDSCRIPT = sh_src/mars4flat.ld
+PORTROM_BASE = 0x022C0000
+MDSPR_ARGS = --winoff $(shell python3 tools/gen_ld_ssf.py --winoff)
+SHCCFLAGS += -DCART_FLAT
+MDCCFLAGS += -DCART_FLAT
+SHASFLAGS += --defsym CART_FLAT=1
+endif
 # `CARTSSF=1` = the SSF2 cart mapper (2026-10-31, docs/design/SILICON.md 4e): the CARTMB=4
 # layout plus a paged region above 4 MB (.pages, sh_src/pages_data.s) reached through a
 # 512 KB slot the 68K pages on the SH-2's request (md_src/md_bank.c, COMM10 0x5Bxx). The
@@ -461,7 +401,7 @@ SHOBJS += $(patsubst %.c,%.o,$(wildcard sh_src/*.c))
 # the compose fast path reads it, so it is NOT in the default link —
 # the wildcard above would otherwise pull it into every build,
 # including the shipping rom.
-SHOBJS := $(filter-out sh_src/sprbake_data.o sh_src/md_sprart_data.o sh_src/artbake_data.o,$(SHOBJS))
+SHOBJS := $(filter-out sh_src/md_sprart_data.o sh_src/artbake_data.o,$(SHOBJS))
 # `make ... R60NEW=1` = THE REBUILD (Mike's order, 2026-10-14): the old renderer is DELETED,
 # not optimised -- "it only worked for the 68K port". sh_src/m_main.c and sh_src/s_main.c are
 # not compiled; sh_src/r60/ provides m_main() and s_main() instead. The port
@@ -473,8 +413,6 @@ ifdef R60NEW
 SHOBJS := $(filter-out sh_src/m_main.o sh_src/s_main.o,$(SHOBJS))
 SHOBJS += $(patsubst %.c,%.o,$(wildcard sh_src/r60/*.c))
 sh_src/r60/%.o: SHCCFLAGS += -Ish_src
-SHCCFLAGS += -DR60_NEW
-MDCCFLAGS  += -DR60_NEW
 # `R60SLAVEWIN=1` = the slave owns the frame: draws a snapshot, then does the window
 # (packet, CRAM, flip request, FM down) itself; the master only ticks and snapshots.
 ifdef R60SLAVEWIN
@@ -498,8 +436,6 @@ endif
 # (r60_plot5_bad: low 16 = rows differing, high = end-x differing; r60_plot5_rows). 2026-10-17.
 # `R60TXTFAST=1` (with R60TXTPOOL) = text rows skipped by content/pending counts and a 256-entry
 # converted-glyph cache keyed on (pal, code, LUT generation). 2026-10-17.
-# `R60ROWCLR=1` (with R60PLOT5) = the bank clear zeroes each drawn sprite row's own span
-# instead of the sprite's box: the box clear cost 57 lines a pass in the demo. 2026-10-17.
 # `R60ROWFILL=1` (with R60ROWCLR) = the span clear uses the VDP fill engine instead of CPU stores.
 # `R60CRAMMASK=1` = the master hands the slave a mask of sprite colour sets whose words changed
 # (cached compare on the writer); the commit skips the rest. 2026-10-17.
@@ -507,9 +443,6 @@ endif
 # changed sprite's box and no pending text cell, keeps its pixels (no clear, no draw). 2026-10-17.
 ifdef R60KEEPSPR
 SHCCFLAGS += -DR60_KEEPSPR
-endif
-ifdef R60ROWCLR
-SHCCFLAGS += -DR60_ROWCLR
 endif
 ifdef R60PLOT5
 SHCCFLAGS += -DR60_PLOT5
@@ -527,7 +460,6 @@ endif
 # Pad: A punch, B kick, C jump, START = start, Y (or START+A) = coin; the dips want two coins a play.
 ifdef R60LIVEPAD
 MDCCFLAGS += -DR60_LIVEPAD
-SHCCFLAGS += -DPORT_LIVEPAD
 endif
 # `PORTREGION=N` = the region byte's power-on value (sh_src/port_l2.c port_region): 0 = the
 # reference set, 1 = altbeastj (games/altbeast/glue.c). 2026-10-30.
@@ -536,7 +468,8 @@ SHCCFLAGS += -DPORT_REGION=$(PORTREGION)
 endif
 # `R60SOUND=1` = the game's music: the sound lab's Z80 player on the 68K side (md_src/md_sound.c),
 # streams from the cart's .sounddata blob (tools/sound_blob.py), commands from the port's MCU
-# mailbox via COMM10. Needs NOTILESMD=1 (the blob takes the MD tile blob's room). 2026-10-18.
+# mailbox via COMM10. The blob sits in the cart room the
+# 68K tile blob had before it was removed (2026-11-18). 2026-10-18.
 ifdef R60SOUND
 MDCCFLAGS += -DR60_SOUND
 SHCCFLAGS += -DPORT_SOUND
@@ -565,7 +498,7 @@ OPM_LANE_ROWSCALE ?= 1.00028
 # `R60CUTPF=1` = preload the demo's transformation-cut art (pages 10/11) before the switch
 # (sh_src/r60/r60_planes.c r60_pf_step). 2026-10-19.
 ifdef R60CUTPF
-SHCCFLAGS += -DR60_CUTPF $(if $(R60PFFORM),-DR60_PF_FORM=$(R60PFFORM)u)   # R60PFFORM=N: in play, preload the cut pages from N orbs (default 2; a probe sets 1)
+SHCCFLAGS += $(if $(R60PFFORM),-DR60_PF_FORM=$(R60PFFORM)u)   # R60PFFORM=N: in play, preload the cut pages from N orbs (default 2; a probe sets 1)
 endif
 # `R60PALMAP=1` = sprite palettes 0-63 mapped onto the 16 32X colour banks per pass (sw262):
 # without it palette n drew with the colours of (n & 15) (hit flashes, power-up forms).
@@ -595,9 +528,16 @@ endif
 ifdef R60BKBENCH
 SHCCFLAGS += -DR60_BKBENCH=$(R60BKBENCH)
 endif
+# `R60TILEDEDUP=1` = each identical 8x8 tile is stored once, plus a 16-bit table from the
+# 16K logical tile codes to the stored tile (tools/gen_tiles.py; r60_tile_pixels in
+# sh_src/r60/r60_tiles.h). Pixels and codes are unchanged; a tile draw pays one cart read.
+ifdef R60TILEDEDUP
+SHCCFLAGS += -DR60_TILE_DEDUP
+SHASFLAGS += --defsym R60_TILE_DEDUP=1
+endif
 ifdef R60BAKEART
-ifndef CARTSSF
-$(error R60BAKEART needs CARTSSF=1: the windows are the SSF layout's)
+ifeq ($(filter 1,$(CARTSSF) $(CARTFLAT)),)
+$(error R60BAKEART requires the compact CARTSSF or CARTFLAT layout)
 endif
 SHCCFLAGS += -DR60_BAKEART $(if $(R60BAKEARTCHECK),-DR60_BAKEARTCHECK)
 SHASFLAGS += --defsym R60_BAKEART=1
@@ -608,7 +548,10 @@ ARTBAKE_RUNS = r0=$(ARTBAKE_CORPUS)/round0 r1=$(ARTBAKE_CORPUS)/round1 r2=$(ARTB
 	r3=$(ARTBAKE_CORPUS)/round3 r4=$(ARTBAKE_CORPUS)/round4 tape=$(ARTBAKE_CORPUS)/tape
 # window 0 = page 8 (SH-2 0x02380000) from the 16-aligned end of sound.bin to 64 bytes short of
 # the page's end: the rom's last 48 bytes are the build stamp (tools/build_id.py, 0xFF pad)
-ARTBAKE_WIN0 = $(shell python3 -c "import os;s=(os.path.getsize('sh_src/sound.bin')+15)&~15;print('0x%08X:0x%X'%(0x02380000+s,0x80000-s-64))")
+# ARTBAKE_PREFIX = the music at the head of page 8; WORKSET_MUSIC = the same for the working-set bake
+ARTBAKE_PREFIX ?= sh_src/sound.bin
+WORKSET_MUSIC ?= sh_src/sound.bin
+ARTBAKE_WIN0 = $(shell python3 -c "import os;s=(os.path.getsize('$(ARTBAKE_PREFIX)')+15)&~15;print('0x%08X:0x%X'%(0x02380000+s,0x80000-s-64))")
 # window 1 (the slot-6 tail after .portcode) is empty on a PORTTAPEPAD build: the in-port input
 # tape lives in .portcode and takes it past 0x375000 (measurement roms only; coverage -44 KB)
 # `ARTBAKENOWIN1=1` = the same empty window 1 on a normal build (2026-11-05: p15bpt4's zombies,
@@ -619,7 +562,16 @@ ifneq ($(or $(PORTTAPEPAD),$(ARTBAKENOWIN1)),)
 SHASFLAGS += --defsym ARTBAKE_NOWIN1=1   # no .artbake1 input section: an empty pinned section inside .portcode wiped the image
 endif
 ARTBAKE_WIN2 = 0x022B1000:0xF000
-ARTBAKE_CHUNKS = $(ARTBAKE_WIN0),$(ARTBAKE_WIN1),$(ARTBAKE_WIN2),0x02298000:0x6100
+ARTBAKE_CHUNKS = $(ARTBAKE_WIN0),$(ARTBAKE_WIN1),$(ARTBAKE_WIN2),0x02298000:0x6100$(ARTBAKE_CHUNK4)
+ifdef CARTFLAT
+SHASFLAGS += --defsym R60_ARTBAKE4=1
+# The workset owns slot 7. Rank the shared bake into the permanent low-ROM
+# windows and leave only its index in window 0 for the workset builder to read.
+ARTBAKE_WIN0 = $(shell python3 -c "import os;s=(os.path.getsize('$(ARTBAKE_PREFIX)')+15)&~15;print('0x%08X:0x8000'%(0x02380000+s))")
+ARTBAKE_CHUNK4 = ,0x021E7000:0x4D000
+ARTBAKE_EXTRA_BINS = sh_src/artbake_4.bin
+WORKSET_GLOBAL_EXTRA = --global-chunk 0x021E7000:sh_src/artbake_4.bin
+endif
 # `LAUNCHER=1 LAUNCHER_PAYLOAD=<file>` = THE LAUNCHER'S PAGE (2026-11-13): one 512 KB page
 # linked after the last game page (sh_src/pages_data.s), holding the payload wrapped by
 # tools/launcher_page.py. Both SH-2s sum it through slot 7 at boot and the game's page comes
@@ -644,11 +596,61 @@ endif
 # COMM10 between slave passes and withholds snapshots until the ack; the slave purges its cache
 # at the next pass start. `R60BAKEPAGES=1 R60BAKEPAGESNOSW=1` = the pages without the switch
 # (page 8 everywhere, the 2026-11-04 19:25 gate build p15bp).
+# `R60COMPACTPAGES=1` = four pages: rounds 1 and 2 share one ranked baked-art cache. A cache
+# miss takes the exact scalar sprite path, so this changes acceleration coverage, not content.
+# The baker writes the level -> physical-page map into artbake.h.
+# `R60COMPACTPAGES=1 R60PAGEPACK2=1` (needs R60TILEDEDUP=1) = THE 5.0 MB LINE (2026-11-14,
+# passed on the MiSTer 2026-11-18): two pages, and a fourth global art window at 0x021E7000
+# in the room tile deduplication frees below the speech data. The linker guards that window
+# against the RAM-load image below it and the speech data above (tools/gen_ld_ssf.py).
+ifdef R60PAGEPACK2
+$(foreach f,R60BAKEPAGES R60COMPACTPAGES R60TILEDEDUP R60SOUNDPAGES,$(if $($(f)),,$(error R60PAGEPACK2 requires $(f)=1)))
+endif
 ifdef R60BAKEPAGES
-SHCCFLAGS += $(if $(R60BAKEPAGESNOSW),,-DR60_BAKEPAGES)
+ifdef R60PAGEPACK2
+MDCCFLAGS += -DR60_PAGE_PACKED
+SHCCFLAGS += -DR60_PAGE_PACKED
+SHASFLAGS += --defsym R60_ARTBAKE4=1
+ARTBAKE_PAGESPEC = r0+tape+r2,r1+r3+r4
+ARTBAKE_PAGEBINS = sh_src/artbake_p9.bin
+SOUND_PAGE_BINS = sh_src/sound_p8.bin sh_src/sound_p9.bin
+SOUND_PAGE_SPEC = 90,91,92,93,94,96;90,91,93,94,95,97
+SOUND_PAGE_PAD = --pad-all-to 202661
+ARTBAKE_PAGE_PREFIXES = sh_src/sound_p8.bin,sh_src/sound_p9.bin
+ARTBAKE_PREFIX = sh_src/sound_p8.bin
+WORKSET_MUSIC = sh_src/sound_p8.bin
+# appended to ARTBAKE_CHUNKS lazily: WIN0 reads sound_p8.bin's size, which the build makes first
+ARTBAKE_CHUNK4 = ,0x021E7000:0x4D000
+ARTBAKE_EXTRA_BINS = sh_src/artbake_4.bin
+WORKSET_GLOBAL_EXTRA = --global-chunk 0x021E7000:sh_src/artbake_4.bin
+SHASFLAGS += --defsym ARTBAKE_PAGES=2
+ARTBAKE_FIRST_FREE_PAGE = 10
+else
+ifdef R60COMPACTPAGES
+MDCCFLAGS += -DR60_COMPACT_PAGES
+ARTBAKE_PAGESPEC = r0+tape,r1+r2,r3,r4
+ARTBAKE_PAGEBINS = sh_src/artbake_p9.bin sh_src/artbake_p10.bin sh_src/artbake_p11.bin
+SHASFLAGS += --defsym ARTBAKE_PAGES=4
+ARTBAKE_FIRST_FREE_PAGE = 12
+else
 ARTBAKE_PAGESPEC = r0+tape,r1,r2,r3,r4
 ARTBAKE_PAGEBINS = sh_src/artbake_p9.bin sh_src/artbake_p10.bin sh_src/artbake_p11.bin sh_src/artbake_p12.bin
 SHASFLAGS += --defsym ARTBAKE_PAGES=5
+ARTBAKE_FIRST_FREE_PAGE = 13
+endif
+endif
+endif
+# `R60SOUNDPAGES=1` = PER-PAGE MUSIC: each slot-7 page carries only the songs its levels play
+# (tools/sound_pages.py), not the whole blob. The 68K reads each page's offsets from the
+# generated md_src/sound_pages.h and is told of a page change by md_src/md_bank.c. Every page
+# is padded to one size, so the baked art behind the music keeps one address.
+ifdef R60SOUNDPAGES
+$(foreach f,R60COMPACTPAGES R60SOUNDCOMPACT,$(if $($(f)),,$(error R60SOUNDPAGES requires $(f)=1)))
+MDCCFLAGS += -DR60_SOUND_PAGES=1
+SHASFLAGS += --defsym R60_SOUND_PAGES=1
+SOUND_PAGE_BINS ?= sh_src/sound_p8.bin sh_src/sound_p9.bin sh_src/sound_p10.bin sh_src/sound_p11.bin
+SOUND_PAGE_SPEC ?= 90,91,92,93,94,95,96,97;90,91,93,95,96;90,91,93,94;90,91,93,95,97
+SOUND_PAGE_PAD ?= --pad-after-first 239027
 endif
 # the recipes sit below `all:` with the sprbake rules -- a rule up here becomes the DEFAULT GOAL
 endif
@@ -668,6 +670,63 @@ endif
 # Reserves pen253; counters are visible only when the renderer presents an image.
 ifdef R60RIGSPLIT
 SHCCFLAGS += -DR60_RIGSPLIT=$(R60RIGSPLIT)
+endif
+ifeq ($(R60CUTCENSUS),1)
+SHCCFLAGS += -DR60_CUT_CENSUS
+MDCCFLAGS += -DR60_CUT_CENSUS
+endif
+ifeq ($(R60CUTFLIP),1)
+SHCCFLAGS += -DR60_CUT_FLIP
+endif
+ifeq ($(R60WRAMPLANES),1)
+ifneq ($(R60CUTFLIP),1)
+$(error R60WRAMPLANES requires R60CUTFLIP=1)
+endif
+ifneq ($(R60IDLECONSUME),1)
+$(error R60WRAMPLANES requires R60IDLECONSUME=1)
+endif
+SHCCFLAGS += -DR60_WRAM_PLANES
+MDCCFLAGS += -DR60_WRAM_PLANES
+ifeq ($(LAUNCHER),1)
+MDLDFLAGS += -Wl,--defsym,__wram_planes_launcher=1
+endif
+endif
+ifeq ($(R60TEXTBLANK),1)
+SHCCFLAGS += -DR60_TEXT_BLANK
+endif
+# `R60TILES4=1` = THE TILE ART AT FOUR BITS A PIXEL (2026-11-16). The rom carries
+# sh_src/tiles4.bin (tools/pack_tiles4.py, 512 KB) in place of tiles.bin (1 MB, one byte a
+# pixel) and the five readers unpack a row from one 32-bit word (sh_src/r60/r60_tiles.h).
+# Every reader is a cache fill: 97.7% of play frames convert no tile at all (ares, the
+# level-1 tape, 31,000 frames), so this is cart space, not frame time. Not on the line.
+ifdef R60TILES4
+SHCCFLAGS += -DR60_TILES4
+SHASFLAGS += --defsym R60_TILES4=1
+endif
+# `R60TILEGEN=1` = observed exact tile generation: a TGM2 sparse lookup and its
+# MD-ready 32-byte patterns replace palette conversion on a hit.  The current scalar
+# path remains the miss fallback.  R60TILES4 recovers more low-cart space than the
+# lookup consumes, so this needs no mapper page and makes the ROM smaller overall.
+ifdef R60TILEGEN
+ifndef R60TILES4
+$(error R60TILEGEN requires R60TILES4=1)
+endif
+$(if $(R60TILEGENLOOKUP),,$(error R60TILEGEN=1 needs R60TILEGENLOOKUP=/absolute/file.tgm))
+$(if $(R60TILEGENPATTERNS),,$(error R60TILEGEN=1 needs R60TILEGENPATTERNS=/absolute/patterns.bin))
+SHCCFLAGS += -DR60_TILE_GENERATED
+SHASFLAGS += --defsym R60_TILE_GENERATED=1
+endif
+# `R60TILEBLOCK=1` = conservative destination-local tile claims.  A new tile
+# may take one empty preferred slot shared by four consecutive physical codes;
+# the normal two candidate sets, exact key, pins, eviction and claim-any escape
+# remain unchanged.  The matching exact-slot check keeps deduplication intact.
+# This targets longer R60TILEBATCH DMA runs and is measurement-only until its
+# packet counters and gameplay gates beat the shipping allocator.
+ifdef R60TILEBLOCK
+ifndef R60TILEBATCH
+$(error R60TILEBLOCK requires R60TILEBATCH=1)
+endif
+SHCCFLAGS += -DR60_TILE_BLOCKCLAIM
 endif
 # `R60PUNCHTHRU=1` (with R60PUNCH2) = THE NO-READ PUNCH (2026-11-05): the FG punch writes a reserved
 # through pen (CRAM bit 15, entry 0's colour; 255 on a NOBARS build, 254 under bars) through the
@@ -729,7 +788,10 @@ ifdef R60WORKSET
 ifneq ($(strip $(R60WORKSET)),1)
 $(error R60WORKSET must be 1)
 endif
-$(foreach f,CARTSSF R60BAKEART R60BAKEPAGES R60SPRPREP R60ZOOMFAST R60ROWFAST R60PLOT5 R60PALMAP R60SLAVEWIN R60LIVEPAD PORTBOOT,$(if $($(f)),,$(error R60WORKSET requires $(f)=1)))
+$(foreach f,R60BAKEART R60SPRPREP R60ZOOMFAST R60PLOT5 R60PALMAP R60SLAVEWIN R60LIVEPAD PORTBOOT,$(if $($(f)),,$(error R60WORKSET requires $(f)=1)))
+ifeq ($(filter 1,$(CARTFLAT)),)
+$(foreach f,CARTSSF R60BAKEPAGES,$(if $($(f)),,$(error R60WORKSET requires $(f)=1)))
+endif
 ifneq ($(strip $(R60BAKEPAGESNOSW)$(R60BAKEARTCHECK)$(R60MBAND)$(R60PLOT5CHECK)$(R60ZOOMCHECK)$(R60PUNCH2CHECK)$(R60MASKBLOCK)$(R60ARTCACHE)$(R60PRIOMASK)$(R60PRIOROW)),)
 $(error R60WORKSET conflicts with alternate atlas/worker/page/check experiments)
 endif
@@ -782,7 +844,29 @@ ifdef R60MACROPACKETS
 R60_MACRO_DEPS = $(R60MACROPACKETS)
 R60_MACRO_BAKE_ARG = --macro-packets $(R60MACROPACKETS)
 endif
-SHCCFLAGS += -DR60_SPRITE_MACRO_PROBE=1
+# A second complete working-set page can carry an independently selected macro
+# asset pool for the title's second stress phase.  It is mapped into the same
+# slot-7 address, so every pointer and the page-resident code ABI stay fixed.
+# The optional page follows the baked-art pages and precedes the launcher.
+# Keep the derived number explicit on both CPUs because the 68K sound lane must
+# treat this page's sound prefix as page 8, not as a sound-page index.
+ifdef R60MACROPACKETS2
+ifndef R60MACROPACKETS
+$(error R60MACROPACKETS2 requires R60MACROPACKETS)
+endif
+ifndef R60WORKSETCODE
+$(error R60MACROPACKETS2 requires R60WORKSETCODE)
+endif
+ifndef ARTBAKE_FIRST_FREE_PAGE
+$(error R60MACROPACKETS2 requires R60BAKEPAGES)
+endif
+R60_WORKSET_PHASE2_PAGE ?= $(ARTBAKE_FIRST_FREE_PAGE)
+R60_MACRO2_DEPS = $(R60MACROPACKETS2)
+R60_MACRO2_BAKE_ARG = --macro-packets $(R60MACROPACKETS2)
+SHCCFLAGS += -DR60_WORKSET_PHASE2=1 -DR60_WORKSET_PHASE2_PAGE=$(R60_WORKSET_PHASE2_PAGE)u
+MDCCFLAGS += -DR60_WORKSET_PHASE2=1 -DR60_WORKSET_PHASE2_PAGE=$(R60_WORKSET_PHASE2_PAGE)u
+SHASFLAGS += --defsym R60_WORKSET_PHASE2=1 --defsym R60_WORKSET_PHASE2_PAGE=$(R60_WORKSET_PHASE2_PAGE)
+endif
 endif
 # Fixture-only live owner-macro experiment.  Keep the admission probe enabled
 # beside it until framebuffer/bookkeeping differentials have passed; this is
@@ -802,8 +886,7 @@ endif
 # Both the scalar control and live diagnostic compile and call identical code.
 # Only this volatile data initializer differs, keeping code/BSS layout stable
 # enough for a meaningful frame-for-frame differential.
-SHCCFLAGS += -DR60_SPRITE_MACRO_LIVE=1 \
-	-DR60_SPRITE_MACRO_LIVE_INITIAL=$(if $(R60MACROLIVEDRAW),1,2)
+SHCCFLAGS += -DR60_SPRITE_MACRO_LIVE_INITIAL=$(if $(R60MACROLIVEDRAW),1,2)
 endif
 # R60BKHOIST=1: keep the baked-row palette transform constants in high
 # registers for the complete sprite instead of rebuilding and saving them for
@@ -867,7 +950,7 @@ endif
 # Text colours past 16 borrow the nearest seated colour: r60_txt_borrow[0] sums the borrowed
 # (pal, pen) pairs over windows, [1] is the worst window. Implies R60TXTPOOL.
 ifdef R60TXTPOOL15
-SHCCFLAGS += -DR60_TXTPOOL -DR60_TXTPOOL15
+SHCCFLAGS += -DR60_TXTPOOL15
 endif
 # `R60TXTPOOLHYB=1` (2026-11-04) = the hybrid text pool: pen 15 of every bank always, plus pen 0
 # of the banks no sprite drew in for three passes (the slave's R60_BANKBUSY); a bank whose pen 0
@@ -875,7 +958,7 @@ endif
 # through pen. Measured on p15i: seats every pair pool-15 borrowed (0 windows short, attract +
 # Neff tape). Supersedes R60TXTPOOL15.
 ifdef R60TXTPOOLHYB
-SHCCFLAGS += -DR60_TXTPOOL -DR60_TXTPOOL15 -DR60_TXTPOOLHYB
+SHCCFLAGS += -DR60_TXTPOOL15
 endif
 # `GOVERNOR=n` = the REBUILD pacing divider (section 2): 2 for bring-up (clean 30 Hz),
 # 1 is the ship state. A divider on the same identical frame, not a phase machine.
@@ -905,9 +988,9 @@ SHOBJS += sh_src/portfull/port.o sh_src/portfull/objdispatch.o \
 # the program image rides sh_src/port_rom_data.s (.incbin), NOT the objcopy-made
 # romimg.o -- that produced an EMPTY section, see the comment in that .s file
 SHLDFLAGS += -T sh_src/portfull/layout.ld
-# __portfull moves .tilesmd (and .porttest) up 8 KB for THIS BUILD ONLY: the port's
-# driver pushes .ramtext's ROM image past the blob's old cart address, and the
-# accepted line must stay byte-identical. sh_src/mars.ld says why in full.
+# __portfull moves .porttest up for THIS BUILD ONLY: the port's driver grows .ramtext's
+# ROM image (it once reached the 68K tile blob, removed 2026-11-18). sh_src/mars.ld says
+# why in full.
 SHLDFLAGS += -Wl,--defsym,__portfull=1
 ifdef PORTHOT
 ifneq ($(strip $(CPORT_HOT)),)
@@ -916,11 +999,7 @@ ifneq ($(strip $(CPORT_HOT)),)
 SHLDFLAGS += -Wl,--defsym,__ramtext_cap_override=0x06039000
 endif
 endif
-# THE MD SIDE MUST SEE PORT_FULL TOO. md_main.c picks TILESMD_CART 0x26C000 under
-# PORT_FULL and 0x26A000 otherwise; with the define only in SHCCFLAGS the 68K
-# fetched art 8 KB below the blob (rd1, 2026-10-04: the compiled bytes carried
-# `addal #0x96AA00`, not 0x96CA00). tools/check_tilesmd_addr.py reads the SOURCE and
-# cannot see which branch was compiled; `make tilesmd-bytes` checks the binary.
+# the 68K side sees PORT_FULL too
 MDCCFLAGS += -DPORT_FULL
 else
 SHOBJS := $(filter-out sh_src/port_l2.o sh_src/port_rom_data.o,$(SHOBJS))
@@ -943,59 +1022,6 @@ SND_BLOB_ARG := --omit-unplayed-sfx
 SND_BLOB_STAMP := compact
 endif
 
-# `make SPRTRUNC=1` = LOOP 17: push only the LIVE sprite records. The
-# list is 64 records; the game fills a mean of 12.5 (max 21, measured).
-# Under NT_WRAP every pushed word costs two 32X register accesses, and
-# the DREQ push is 67 of the 68K's ~107-line handler mean — so the dead
-# padding is the single most expensive thing the 68K does.
-# Measured on identical scripted play: handler mean 83.8 -> 65.4,
-# tail 63.3 -> 46.5. ~18 lines/vint of 68K time back.
-#
-# *** MAME CANNOT PIXEL-GATE THIS BUILD. *** Precisely this and nothing
-# wider: MAME does not model partial DREQ landings, so every truncated
-# packet reads landed==0 there and the master correctly skips it — MAME
-# shows FROZEN SPRITES and the parity statics move. The build takes a
-# DIFFERENT CODE PATH in MAME than on hardware, so a diff measures the
-# emulator gap, not the rom. DRQPROBE settled it on ares (233 of 234
-# short pushes read their true length; tools/drq_probe.py).
-# MAME is still honest about everything else on this build — MD-side
-# handler mean and the window/tail split rank fine — and the renderer
-# itself pixel-gates normally if you build WITHOUT SPRTRUNC. Gate the
-# PIXELS on Mike's ares pass, and keep gating the SHIPPING build in
-# MAME as always. (See CLAUDE.md "What MAME is for now": the limit is
-# per-flag and there are exactly two of them.)
-ifdef SPRTRUNC
-SHCCFLAGS += -DSPR_TRUNC
-MDCCFLAGS += -DSPR_TRUNC
-endif
-# `make BLITSKIP=1` = LOOP 18 job 1 (ATTEMPT 2): stop shipping the parts
-# of the frame that are empty. In blit_half, OR the 8 longs of each 32px
-# group (free — the blit already loads them to store them) and skip the
-# 8 stores when the group is zero AND the TARGET BANK already holds zero
-# there. Per-bank per-row 10-bit mask, 896B at 0x3A300.
-# WHY IT PAYS: 80% of the blit is an FB-write bus-stall floor (LOOP 9;
-# cached vs uncached measured 47.34 vs 47.46 us/row, and a DMAC blit was
-# 1.77x SLOWER), so the only lever left is writing fewer bytes. ares
-# measured 62.7% of groups entirely transparent after MDBGALL moved the
-# background to the MD plane — an SDRAM read is ~5x cheaper than an FB
-# write, so the break-even is ~25% skippable.
-# ATTEMPT 1 CORRUPTED AND WAS REVERTED: it sniffed the bank per call as
-# `MARS_VDP_FBCTL & MARS_VDP_FS`, and the k2 flip sits between the k1 and
-# k2 blits with BOTH CPUs blitting around an edge the master owns. Now
-# the master keeps the parity (fb_draw_par, toggled at its own FS write)
-# and publishes it to the slave in blit-command bit 6. Nothing sniffs.
-#
-# GATE IT LIKE THIS — the two halves go to different tools:
-#   PIXELS -> MAME, and MAME is BETTER at this than ares. Build without
-#     SPRTRUNC so the transport is faithful, then diff gameplay frames
-#     against the same build without BLITSKIP. Any difference is a bug;
-#     that is how attempt 1 was caught in one run.
-#   SPEED  -> ares ONLY. MAME charges the ~2.7us instruction issue and
-#     not the ~47us/row stall, so it shows the cost of the test and none
-#     of the saving (attempt 1 measured hmean 65.4 -> 66.1 there).
-ifdef BLITSKIP
-SHCCFLAGS += -DBLIT_SKIP
-endif
 # `make PRHOLD=<n>` — pair-hold sweep: cycles a departed sprite set
 # keeps its CRAM pair before release (default 90 in m_main.c).
 # `make SHIMBURN=N` = 2026-09-06 sensitivity probe: burn ~N beam lines of
@@ -1057,28 +1083,6 @@ endif
 # tiles. Over-broad by mds_install's own invariant (a slot is stale iff
 # its set's line or pen map changed): mds_install's changed[] wiped 2 tags
 # where the flush wiped 1824. This drops the blanket wipe.
-# `make ... TILESMD=1` = 2026-09-17. Every tile is baked to MD 4bpp with
-# its round's pen map already applied (tools/bake_tiles_md.py), so
-# md_emit_art becomes a 32-byte copy instead of 64 ROM reads + 64 table
-# lookups + 32 writes per tile per ship. Proven byte-identical: 941/941
-# live VRAM slots re-emitted through the tool's port of the C loop.
-# 425KB into the measured 593KB free gap at 0x263C00 (mars.ld places it
-# explicitly and asserts on overrun).
-# NOTILESMD=1 drops it again, the way NOSPRBAKE drops the sprite blob. The PORTFULL
-# probe needs it: the blob is 519 KB and .tilesmd's load address is FIXED at
-# 0x26A000, so .ramtext's ROM image -- which follows .data, and therefore moves with
-# every byte of .text -- runs into it. Measured 2026-10-01: the port's generated unit
-# plus the 398 register thunks pushed .ramtext 0x77B past 0x26A000 and the link
-# failed with ".ramtext ROM image reached .tilesmd". Moving .tilesmd instead would
-# mean changing the four hardcoded 0x26A000 references in md_src/md_main.c; dropping
-# a blob this probe never reads costs nothing.
-ifdef TILESMD
-ifndef NOTILESMD
-SHCCFLAGS  += -DTILES_MD
-SHASFLAGS  += --defsym TILES_MD=1
-SHOBJS_EXTRA += sh_src/tiles_md_data.o
-endif
-endif
 # `make ... C1NOFB=1` = LOOP29 175 / PLAN-TILES-TO-VDP step 3. Needs
 # CAT1MD. Removes the FB cat-1 pass entirely so MD plane A's priority
 # bit carries cat1 on its own. Sprites then wrongly cover cat1 where
@@ -1115,11 +1119,6 @@ $(error PORTTEST needs sh_src/port_selftest.c: generate it with tools/gen_selfte
 endif
 SHCCFLAGS += -DPORT_TEST -fno-strict-aliasing
 endif
-ifdef C1NOFB
-ifndef C1FB
-SHCCFLAGS += -DC1_NOFB
-endif
-endif
 # `make ... MDSPROFF=1` = LOOP29 176. Drop the MD-VDP sprite offload.
 # PLAN-TILES-TO-VDP's palette pack uses ALL FOUR MD CRAM lines for the
 # tile layers, which leaves none for sprites -- and that is consistent,
@@ -1141,17 +1140,6 @@ SHCCFLAGS += -DMDP_LINES4
 # carried no such define, so build/port/.build_flags had MDP_LINES4 on the SH-2 list only
 # and VDP CRAM line 0 read zero in every dump. The 4f69372d hunk did not carry this line.
 MDCCFLAGS += -DMDP_LINES4
-endif
-# `make ... MDSREFUSE=1` = LOOP29 190. A tile colour set that is not in
-# the scene's baked table is REFUSED an MD line instead of being handed
-# to the dynamic allocator. 189 measured that pinning MORE sets makes the
-# churn worse, because everything outside the table still goes dynamic
-# and the lines fill up. Needs MDSTATIC. Refused cells currently render
-# as backdrop -- the framebuffer fallback for BG/FG-cat0 does not exist
-# yet -- so this is a measurement first: read mdalloc [30] (refusals)
-# against the churn, and look at a frame.
-ifdef MDSREFUSE
-SHCCFLAGS += -DMDS_REFUSE
 endif
 # `make ... MISSKEEP=1` = LOOP29 182. NOP the game's own clear of its
 # missed-frame counter at 0x930 so 0xFFF144 accumulates. Every 0.0%
@@ -1178,24 +1166,6 @@ endif
 ifdef PASSCOUNT
 export PASSCOUNT
 endif
-# `make ... FRAMEDONE=1` = LOOP29 186 / LOOP-DECOMPILE 70. The game knows
-# exactly when its frame is complete -- the instant its main loop reaches
-# its wait -- and the pipeline has been inferring it from windows and
-# phases, with 0.42 of the echo phase spent waiting on a launch it could
-# have had earlier. A thunk at the gameplay loop's own wait call raises
-# COMM10 bit 15, and the master launches on that. Needs the SH-2 side:
-# FRAMEDONE=1 sets both. FRAMEDONEWAIT=n (default 3) is the timeout for
-# scenes whose wait is not the gameplay loop's.
-# LATENCY patch, not throughput: the slave does the same work, sooner.
-ifdef FRAMEDONE
-export FRAMEDONE
-SHCCFLAGS += -DFRAME_DONE
-# LOOP29 187: the MD side needs it too, and I shipped a build with it on
-# the SH-2 ONLY -- so the thunk had no `ori` and the publishes did not
-# preserve the bit. It measured 0% told, which was my flag plumbing and
-# not the idea.
-MDCCFLAGS += -DFRAME_DONE
-endif
 # `make ... PALAPOST=1` = LOOP29 166, a PATCHER change (no SH-2 flag).
 # The colour cycler's dirty mark (PAL_THUNK_A, 0x30C2) fires BEFORE its
 # four stores at 0x30F8, so a consume landing in that gap ships the old
@@ -1218,29 +1188,6 @@ endif
 ifdef XDEF
 SHCCFLAGS += -D$(XDEF)
 endif
-# `make ... ARTTAIL=1` = tile art rides along in every cell chunk (the
-# scroll-in pop-in: art used to wait for a tile chunk, phase 0 of the
-# 9-window rotation). Both CPUs.
-ifdef ARTTAIL
-SHCCFLAGS += -DART_TAIL
-MDCCFLAGS += -DART_TAIL
-endif
-# ROWDEFER=1 = re-arm the row-defer ship gate (historical). It killed
-# the purple band on 2026-08-25, but the BG backstop then fixed the
-# purple at the ROOT, and the gate's cost surfaced in Mike's corpus
-# 2026-08-26: ~26 deferred rows/frame ship TWO-frame-stale — the thin
-# displaced strips he boxed in frame 800. With the gate off: purple
-# still 0 (backstop holds), BAD1 best-ever 160. Superseded; off by
-# default.
-ifndef ROWDEFER
-SHCCFLAGS += -DNO_ROW_DEFER
-endif
-# SHADCAP=n = max shadow-record height that gets TRUE darkening (taller
-# renders silhouette). 48 was the old budget cap; 255 measured clean
-# 2026-08-26 (cadence 1.049, bad1 145 best-ever) WITH the stale-LUT
-# fallback and the through-stipple — the three ship together.
-SHADCAP ?= 255
-SHCCFLAGS += -DSHAD_CAP=$(SHADCAP)
 # FBXSTAGE=1 = LOOP28 89, THE STAGING SPLIT. Needs FBXPORT. Separates the
 # packet BUILD from the framebuffer WRITE: the build runs after the post,
 # into 1872 bytes of WRAM (free space audited in LOOP28 84), where FM=1
@@ -1275,21 +1222,6 @@ endif
 ifdef FBXECHO
 SHCCFLAGS += -DFBX_ECHO
 MDCCFLAGS += -DFBX_ECHO
-endif
-# BGBOTTOM=1 = 2026-09-21: the BG bottom-band backstop (2026-08-25) blanks
-# a BG cell in view rows 24-27 only where the FG tile over it is fully
-# OPAQUE; level 2's foreground has holes there and the arcade shows the
-# floor through them (black cells around the rocks).
-ifdef BGBOTTOM
-SHCCFLAGS += -DBG_BOTTOM_HOLES
-endif
-# CUTPREFETCH=1 = 2026-09-22: on the cut bit, before the game switches to
-# pages 10/11, claim free slot ways for the cut's tiles from the staging
-# tile RAM and ship their art under scene 9's table (bit 30 of md_tag),
-# so the switch finds its art resident (LESSONS "cut+10 is already the
-# switch": ~800 new tiles at the switch = the transition).
-ifdef CUTPREFETCH
-SHCCFLAGS += -DCUT_PREFETCH
 endif
 # EARLYREC=1 = 2026-09-23: the 68K pushes the sprite records + scroll regs
 # over the DREQ FIFO at the game's IRQ4 exit; the master lands them and
@@ -1349,8 +1281,8 @@ MDCCFLAGS += -DTEST_CART
 # the wrong variable.
 SHCCFLAGS += -DTEST_CART
 # and tell BOTH linkers: md.ld applies the TESTCART boot-stack reserve, mars.ld
-# steps .tilesmd and .porttest up a page so the grown .text does not push the
-# .ramtext image into the blob. Shipping layouts are untouched.
+# steps .porttest up a page so the grown .text does not push the .ramtext image
+# into it. Shipping layouts are untouched.
 MDLDFLAGS += -Wl,--defsym,__testcart=1
 SHLDFLAGS += -Wl,--defsym,__testcart=1
 endif
@@ -1402,7 +1334,7 @@ endif
 # and a held vint takes the game's own short path uncounted. The game
 # runs to our presentation clock instead of racing the beam.
 ifdef GAMEGATE
-MDCCFLAGS += -DGAME_GATE -DGAMEGATE_MAXWAIT=$(if $(GAMEGATEWAIT),$(GAMEGATEWAIT),4)
+MDCCFLAGS += -DGAME_GATE
 endif
 # MDSPR=1 = P3 (docs/design/P3.md): mob-class sprite records render as MD VDP
 # hardware sprites. Art blob (tools/bake_mdspr.py) pinned at cart
@@ -1415,64 +1347,13 @@ SHCCFLAGS += -DMD_SPR
 MDCCFLAGS += -DMDSPR
 SHOBJS += sh_src/md_sprart_data.o
 endif
-# PALGLOW=1 = PALSTATIC v2 GLOW BAKE, the real thing: the 68K mask
-# (as GLOWMASK) PLUS the SH-2 animator (tools/glow_bake.py ->
-# sh_src/glow_tab.h) playing the captured glow rules at 60Hz vint =
-# the arcade's own rate (the game's updates are logic-clocked and
-# stutter at our 73% 68K). Landing-carried glow blocks pause the
-# animator (fade storms, heals); it re-seeds from live PAL_SH.
-# Needs PALSTATIC=1 (scene loads must pause/re-seed it) and
-# TILECLASS=1 (include site).
-ifdef PALGLOW
-ifndef PALSTATIC
-$(error PALGLOW rides the PALSTATIC scene machinery - add PALSTATIC=1)
-endif
-MDCCFLAGS += -DGLOW_MASK
-SHCCFLAGS += -DGLOW_ANIM
-endif
-# MDSTATIC=1 = STATIC-SCENE arc (docs/design/STATIC-SCENE.md): per-scene
-# static MD pen tables (tools/mdpen_bake.py -> sh_src/pal_scenes_md.h)
-# installed at the PALSTATIC scene load, the table's sets pinned against
-# eviction and drift-free, and a VRAM slot-map flush at display-off so
-# the old scene's tiles never compete with the new scene's. Fixes the
-# random-boot flat sky / missing clouds (HANDOFF-SESSION8 4b). Needs
-# PALSTATIC=1 (the load site) and MD_BG (the allocator).
-ifdef MDSTATIC
-ifdef PALSTATIC
-SHCCFLAGS += -DMD_STATIC
-else ifneq ($(filter ship ship-us ship-jp,$(MAKECMDGOALS)),)
-# `make ship-us MDSTATIC=1`: the outer make has no PALSTATIC yet; the
-# sub-make carries SHIP_US (PALSTATIC=1) plus this flag and defines it.
-else
-$(error MDSTATIC installs at the PALSTATIC scene load - add PALSTATIC=1)
-endif
-endif
-ifdef SPRBAKE
-SHOBJS += sh_src/sprbake_data.o
-# -DSPR_BAKE is what job 3's compose fast path compiles against, and it
-# is ALSO what puts SPRBAKE into the flag stamp. A link-only flag is
-# invisible to .build_flags, so `make` after `make SPRBAKE=1` said
-# "nothing to be done" and shipped the probe rom back as the baseline —
-# the exact trap .build_flags exists to prevent.
-SHCCFLAGS += -DSPR_BAKE
-endif
 
 # MDSPROFF must run AFTER every SHCCFLAGS assignment above -- filtering
 # mid-file removed nothing because -DMD_SPR is appended later (measured:
 # the flag had no effect at all, LOOP29 176).
 ifdef MDSPROFF
-SHCCFLAGS := $(filter-out -DMD_SPR -DMDSPR_TOP -DMDSPR_WHY,$(SHCCFLAGS))
+SHCCFLAGS := $(filter-out -DMD_SPR,$(SHCCFLAGS))
 endif
-# `make line NOSLIM=1` = the line WITHOUT the slim pipeline (the FB tile
-# route), for A/B against `make line`. Filtered here, after every
-# assignment, because LINE_FLAGS sets TILESLIM=1 inside the recursive make.
-comma := ,
-ifdef NOSLIM
-SHCCFLAGS := $(filter-out -DTILE_SLIM,$(SHCCFLAGS))
-MDCCFLAGS := $(filter-out -DTILE_SLIM -DSLIM_CAP=40,$(MDCCFLAGS))
-MDASFLAGS := $(filter-out -Wa$(comma)--defsym$(comma)PARTB_HOOK=1,$(MDASFLAGS))
-endif
-
 # FLAG STAMP — objects must depend on the FLAG SET, not just on sources.
 # Without this, `make IDLETOKEN=1` right after a plain `make` reuses every
 # object whose .c file did not change, so half the build silently keeps

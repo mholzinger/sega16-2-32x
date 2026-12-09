@@ -77,3 +77,7 @@ ASSERT(DEFINED(__testcart) || __bss_end <= 0x00FF4C00,
        "68K .bss reached the boot stack region (top 0xFF4FF0, keep 1KB: boot depth measured 202 bytes)")
 ASSERT(!DEFINED(__testcart) || __bss_end <= 0x00FF4E00,
        "TESTCART .bss reached the boot stack region (top 0xFF4FF0, 512B reserve vs 202B measured depth -- trim the suite)")
+
+/* Keep the cabinet's WRAM code at LAUNCHER_SMOKE_RAM out of the plane queue. */
+ASSERT(!DEFINED(__wram_planes_launcher) || __bss_end <= 0x00FF4980,
+       "68K plane queue grew into the cabinet smoke and audio code at 0xFF4980")

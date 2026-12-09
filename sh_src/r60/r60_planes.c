@@ -126,11 +126,11 @@ R60PHWALKCODE static unsigned r60_stale_same(uint16_t cell, unsigned line, unsig
 }
 
 #define TILEMAP_U      ((const volatile uint16_t *)SDRAM_TILEMAP_U)  /* 13 pages x 0x800 w */
+#define TEXT_U         ((const volatile uint16_t *)SDRAM_TEXT_U)     /* S16 text RAM, the port's copy */
 #define PAL_SH         ((const volatile uint16_t *)SDRAM_PAL_SH)
 #define R60_DIAG       ((volatile uint32_t *)0x26028E40u)
 #define R60_MDHOLD     (*(volatile uint16_t *)0x26028FE2u)   /* the display gate's hold for the MD (packet bit 13); the slave's word is 0x26028FE0 */
 #define R60_DIAG2      ((volatile uint32_t *)0x26028E80u)
-extern const uint8_t game_tiles[];           /* 16384 tiles x 64B, one byte a pixel */
 extern unsigned r60_artcap;
 
 /* THE PEN PACK, the old renderer's rule made static (m_main.c:622-633, 3855-3917): four
@@ -153,6 +153,9 @@ uint8_t  r60_smap[NSETS * 8];             /* pixel -> pen, 0 = unmapped */
 uint8_t  r60_set_line[NSETS];             /* cset -> 1..4, 0 = not resident */
 uint8_t  r60_mapid[NSETS];                /* cset -> first set with the same (line, map) */
 uint8_t  r60_set_bg[NSETS];               /* the BG uses the set: colour 0 is a pen */
+#ifdef R60_TILE_GENERATED
+#include "r60_tile_generated.h"
+#endif
 static uint16_t r60_nt_shadow[2][2048];          /* what the MD name tables hold, per plane */
 static uint8_t  r60_rel_wc[2][32];               /* (wc0 & 63) + 1 at each row's last off-screen release, 0 = none */
 #define R60_NT_RELEASED 0x0400u                  /* shadow of an off-screen cell whose pin was dropped: bit 10 is no slot (< 1024) and no attribute */
@@ -433,7 +436,99 @@ static unsigned r60_set_fits(unsigned s, unsigned bg)
     return 0u;
 }
 void r60_map_sync(void);
+void r60_line_plan(void);
 #define R60_MAP_SYNC() r60_map_sync()
+/* LIVE-SCREEN PLAN MAINTENANCE, SPREAD OVER ONE 32-WINDOW ROTATION.
+ *
+ * A soft r60_line_plan() could never publish its trial packing: if it differed,
+ * the live-screen guard refused it, and if it did not, the routine restored the
+ * saved packing.  Its useful side effects were only to mark colour sets which
+ * had left every selected page, retire dead identity families, and age out the
+ * name-table slot-reuse guard.  Doing the complete page census in one window
+ * made the following game tick miss a vblank every 32 packets.
+ *
+ * Scan one tilemap row per ordinary window instead.  A selector change restarts
+ * the sweep, so a completed bitmap always describes one stable pair of planes.
+ * Visible sets remain protected independently by r60_line_for(), which clears
+ * their stale bit on every use.  Hard plans behind a display hold still use the
+ * full weighted census and are not changed by this maintenance path. */
+__attribute__((noinline, section(".r60workerprobe")))
+static void r60_soft_plan_step(unsigned reset)
+{
+    static uint32_t seen[4], selectors;
+    static unsigned row;
+    uint32_t now;
+    unsigned page, q;
+
+    if (reset) { row = 0; selectors = 0xFFFFFFFFu; return; }
+    now = ((uint32_t)TEXT_U[0x740u] << 16) | TEXT_U[0x741u];
+    if (row == 0u || now != selectors) {
+        for (q = 0; q < 4u; q++) seen[q] = 0u;
+        selectors = now;
+        row = 0u;
+    }
+    for (page = 0; page < 13u; page++) {
+        const volatile uint32_t *p;
+        uint32_t mask = 0u, s = selectors;
+        for (q = 0; q < 8u; q++, s >>= 4)
+            if ((s & 0xFu) == page) { mask = 1u; break; }
+        if (!mask) continue;
+        p = (const volatile uint32_t *)(TILEMAP_U + page * 0x800u + row * 64u);
+        for (q = 0; q < 32u; q++) {
+            uint32_t v = p[q];
+            unsigned cset;
+            if (v >> 16) { cset = (v >> 22) & 0x7Fu; seen[cset >> 5] |= 1u << (cset & 31u); }
+            if (v & 0xFFFFu) { cset = (v >> 6) & 0x7Fu; seen[cset >> 5] |= 1u << (cset & 31u); }
+        }
+    }
+    if (++row < 32u) return;
+    row = 0u;
+    for (q = 0; q < MD_SLOTS / 32u + 1u; q++) md_reused[q] = 0u;
+#ifdef R60_DROPSTALE
+    r60_stale_any = 0u;
+    for (q = 0; q < NSETS; q++) {
+        unsigned present = (seen[q >> 5] >> (q & 31u)) & 1u;
+        if (r60_set_id[q] && (!r60_set_line[q] || !present)) r60_set_id[q] = 0u;
+        r60_set_stale[q] = (uint8_t)(r60_set_line[q] && !present);
+        r60_stale_any |= r60_set_stale[q];
+    }
+#endif
+    R60_MAP_SYNC();
+}
+
+/* Keep the live-plan cadence out of the master's packed hot-RAM image.  The
+ * ordinary path does one small row sweep; full plans still run only behind a
+ * hold or when visible cells have remained unlined long enough to demand one. */
+__attribute__((noinline, section(".r60workerprobe")))
+void r60_plan_schedule(unsigned held, unsigned win)
+{
+    static unsigned quiet, hard_quiet, hard_wait, hard_last;
+    unsigned hard_due;
+    extern volatile uint16_t r60_census[8];
+
+    if (hard_quiet) hard_quiet--;
+    hard_due = r60_unlined >= 16u && !hard_quiet;
+    r60_soft_plan_step(held || quiet || hard_due);
+    if (held) {
+        if (*(volatile uint32_t *)0x26028FF0u == 1u ||
+            (*(volatile uint32_t *)0x26028FF0u == 0u && (win & 3u) == 0u)) {
+            uint32_t before = R60_DIAG[0];
+            r60_line_plan();
+            r60_census[6] += (uint16_t)(R60_DIAG[0] - before);
+        }
+        quiet = 32u;
+    } else if (quiet) {
+        quiet--;
+    } else if (hard_due) {
+        hard_quiet = (hard_last && r60_unlined >= hard_last) ?
+            (hard_wait < 256u ? hard_wait * 2u : 256u) : 8u;
+        hard_wait = hard_quiet;
+        hard_last = r60_unlined;
+        r60_line_plan();
+        R60_DIAG2[14]++;
+    }
+    r60_unlined = 0;
+}
 /* the slow path, cart: a set packs or gains colour 0, then the slots baked on a moved row re-mark */
 __attribute__((noinline)) static unsigned r60_line_slow(unsigned cset, unsigned bg)
 {
@@ -473,6 +568,36 @@ R60PHWALKCODE static unsigned r60_line_for(unsigned cset, unsigned bg)
  * the age-0 refusal a cell goes blank for a window instead; the second set makes that
  * rare. The hit path checks both sets. */
 static uint32_t r60_ckey[256]; static uint16_t r60_cslot[256];   /* sw197: recent (key, slot), direct-mapped; a stale entry fails the tag check and costs one compare */
+#ifdef R60_TILE_BLOCKCLAIM
+/* Exact preferred-slot hits, new claims, occupied hints.  The hint is not a
+ * third eviction set: only an empty slot may be claimed through it. */
+volatile unsigned r60_block_stats[3];
+/* Cart-resident: the recent-key hit above handles the normal hot case.  Return
+ * A negative slot marks an exact preferred hit, slot + 1 marks an empty hint,
+ * and zero means the preferred slot cannot help this claim.
+ * Keeping this arithmetic out of .ramtext protects the renderer's hard slot. */
+__attribute__((noinline)) static int r60_block_hint(uint32_t key,
+                                                    unsigned code,
+                                                    unsigned cset,
+                                                    unsigned bg,
+                                                    unsigned win,
+                                                    unsigned ci)
+{
+    unsigned hint_set = ((code >> 2) ^ ((unsigned)r60_mapid[cset] << 1) ^
+                         (bg ? 0x2Bu : 0u)) & (NSETS - 1u);
+    unsigned hint = hint_set * MD_NWAYS + (code & 3u);
+    if (!hint || hint >= R60_SOLID0) return 0;
+    if (md_tag[hint] == key) {
+        md_ref[hint] = (uint8_t)win;
+        r60_ckey[ci] = key; r60_cslot[ci] = (uint16_t)hint;
+        r60_block_stats[0]++;
+        return -(int)hint;
+    }
+    if (!md_pin[hint] && md_tag[hint] == 0xFFFFFFFFu) return hint + 1u;
+    if (md_tag[hint] != 0xFFFFFFFFu) r60_block_stats[2]++;
+    return 0;
+}
+#endif
 /* ANY UNPINNED SLOT BEFORE A REFUSAL (2026-10-25). Both candidate sets can be pinned by visible
  * cells while hundreds of slots elsewhere are free to evict: level 1's zombie walls (pur8g f20880,
  * 614 pinned, an FG wall cell refused for 700 frames, set 74's colour-0 purple through it). Cart,
@@ -501,11 +626,21 @@ R60CODE static unsigned r60_claim(unsigned code, unsigned cset, unsigned win, un
     uint32_t key = MD_KEY(code, cset, bg);
     unsigned base[2], k, w;
     unsigned victim = MD_BLANK_SLOT, vage = 0, freei = MD_BLANK_SLOT;
+#ifdef R60_TILE_BLOCKCLAIM
+    int block_hint;
+#endif
     /* RECENT-KEY CACHE (sw197): a scene repeats its tiles (sky, ground, walls); the cell that
      * claimed a tile last leaves (key, slot) in a 256-entry direct-mapped table, and the next
      * cell with that tile checks the slot's tag once instead of probing 16 ways. */
     unsigned ci = (code ^ (cset << 3) ^ (bg << 7)) & 255u;
     if (r60_ckey[ci] == key) { unsigned i = r60_cslot[ci]; if (md_tag[i] == key) { md_ref[i] = (uint8_t)win; return i; } }
+#ifdef R60_TILE_BLOCKCLAIM
+    /* Four consecutive physical codes of one canonical map/plane prefer four
+     * consecutive slots.  The key uses r60_mapid, so this remains stable when
+     * a palette row is recoloured in place (a generated-pattern id would not). */
+    block_hint = r60_block_hint(key, code, cset, bg, win, ci);
+    if (block_hint < 0) return (unsigned)-block_hint;
+#endif
     base[0] = MD_SET(code, cset, bg) * MD_NWAYS;
     base[1] = MD_SET2(code, cset, bg) * MD_NWAYS;
     for (k = 0; k < 2u; k++)
@@ -519,6 +654,12 @@ R60CODE static unsigned r60_claim(unsigned code, unsigned cset, unsigned win, un
             if (tg == 0xFFFFFFFFu) { if (freei == MD_BLANK_SLOT) freei = i; }
             else { unsigned age = (uint8_t)((uint8_t)win - md_ref[i]); if (age > vage) { vage = age; victim = i; } }
         }
+#ifdef R60_TILE_BLOCKCLAIM
+    if (block_hint) {
+        freei = (unsigned)block_hint - 1u;
+        r60_block_stats[1]++;
+    }
+#endif
     if (freei != MD_BLANK_SLOT) {
         md_reused[freei >> 5] |= 1u << (freei & 31u);   /* a free way after a flush is a reuse as far as a stale cell is concerned */
         md_tag[freei] = key; md_ref[freei] = (uint8_t)win; MD_MARK(freei);
@@ -545,14 +686,23 @@ R60ARTCODE static void r60_art_pixels(volatile uint16_t *out, unsigned slot)
         for (k=0;k<16u;k++) out[k]=v;
         return;
     }
-    r60_tb_pixels(out, (const uint32_t *)(game_tiles+(md_tag[slot]&0x3FFFu)*64u),
+#ifdef R60_TILE_GENERATED
+    {
+        const uint16_t *prepared = r60_tg_pattern(md_tag[slot]);
+        if (prepared) {
+            unsigned k;
+            for (k = 0; k < 16u; k++) out[k] = prepared[k];
+            return;
+        }
+    }
+#endif
+    r60_tb_pixels(out, (const uint32_t *)r60_tile_pixels(md_tag[slot]),
                   r60_smap+((md_tag[slot]>>16)&0x7Fu)*8u, (md_tag[slot]>>15)&1u);
 }
 
 /* THE WALK, new. Plane B, the background: page 0 of the tilemap (the page selects never
  * change -- BG page 0, FG page 7), 64 columns by 32 rows of words, read as the arcade
  * means them: code and cset DO overlap in an S16B tile word and that is not a bug. */
-#define TEXT_U         ((const volatile uint16_t *)SDRAM_TEXT_U)  /* S16 text RAM, the port's copy */
 
 /* ONE PLANE'S SEVEN ROWS, FULL WIDTH. The S16 page is 64 cells wide and so is the MD name
  * table, and the game selects one page for all four quadrants (BG 0x0000, FG 0x7777), so
@@ -759,36 +909,55 @@ R60WALKCODE static volatile uint16_t *r60_walk_plane(volatile uint16_t *pk, unsi
 #endif
 static uint32_t r60_pf_pinned[MD_SLOTS / 32u];
 static unsigned r60_pf_row, r60_pf_npin, r60_pf_cur, r60_pf_hold, r60_pf_clean;
-static unsigned r60_pf_prehold;                  /* 1: entering cut, 2: returning to play; held until that page switch completes */
+static unsigned r60_pf_cut_ready;
+unsigned r60_pf_cut_phase;                        /* 0 play, 1 armed, 2 entering, 3 cut, 4 leaving; publisher scopes atomic back-pressure to this transaction */
 static uint16_t r60_pf_ret_sel[2], r60_pf_ret_xs[2], r60_pf_ret_ys[2];   /* the pages and scroll the game returns to after the cut (saved at the switch in) */
 unsigned r60_pf_stats[6];                        /* [0] slots preloaded [1] art shipped [2] no free way [3] releases [4] return-page walks [5] cut-page walks */
-/* Cold transition policy: one call per plane build is cheaper than growing the
- * RAM-resident walk, and the master has ample idle time. */
-__attribute__((noinline)) static unsigned r60_pf_page_hold(uint32_t pages,
-                                                           unsigned active)
+/* A beast cut is one renderer transaction.  Arm it from the hero's specific
+ * transformation state, then use the transformation effect owner only while
+ * that transaction is armed.  The retracted prehold treated every mismatch
+ * between the generic effect-owner byte and cut pages as a cut; ordinary
+ * power-up effects consequently blanked live play on MiSTer. */
+__attribute__((noinline)) static unsigned r60_pf_cut_hold(uint32_t pages,
+                                                          unsigned active)
 {
     unsigned cut = (pages >> 16) == 0xAAAAu || (pages & 0xFFFFu) == 0xBBBBu;
     extern unsigned char WRAM_BASE[];
     const volatile uint8_t *w = (const volatile uint8_t *)WRAM_BASE;
     unsigned owner = w[0x3148u] != 0u;
-    /* FUN_90F4 waits one game frame before publishing the cut owner.  At
-     * that point the MD palette can beat this builder's completed name table
-     * to the screen.  Player slots 0 and 8 expose the preceding edge as target
-     * form 3's state-15 countdown reaching two.  The target-form guard is
-     * essential: states 0/1/2 use the same countdown for ordinary spirit-orb
-     * upgrades, which must never blank the playfield. */
     unsigned entering = (w[0x6Bu] == 3u && w[0x20u] == 0x15u &&
                          w[0x22u] != 0u && w[0x22u] <= 2u) ||
                         (w[0x46Bu] == 3u && w[0x420u] == 0x15u &&
                          w[0x422u] != 0u && w[0x422u] <= 2u);
-    if (entering)
-        r60_pf_prehold = 1u;
-    if (cut != owner)
-        r60_pf_prehold = owner ? 1u : 2u;
-    else if (!active && ((r60_pf_prehold == 1u && cut) ||
-                         (r60_pf_prehold == 2u && !cut)))
-        r60_pf_prehold = 0u;
-    return (r60_pf_prehold != 0u) | active;
+
+    if (!r60_pf_cut_phase && entering) r60_pf_cut_phase = 1u;
+    if (r60_pf_cut_phase == 1u) {
+        /* State 15 identifies this as a beast cut, but precedes the effect by
+         * several presented frames.  Arm at count two; hide once that state
+         * finishes, before the first large face sprite can share the level
+         * planes.  Waiting for the generic effect owner is one frame late. */
+        if (!entering || owner || cut) r60_pf_cut_phase = 2u;
+        else return 0u;
+    }
+    if (r60_pf_cut_phase == 2u) {
+        if (cut && !active) {
+            /* Five renderer windows cover the provisional-pen re-key and its
+             * tile uploads.  Releasing earlier exposes blue field cells; the
+             * arcade keeps this interval hidden inside the cut as well. */
+            if (++r60_pf_cut_ready < 5u) return 1u;
+            r60_pf_cut_ready = 0u;
+            r60_pf_cut_phase = 3u;
+        } else return 1u;
+    }
+    if (r60_pf_cut_phase == 3u) {
+        if (!owner && cut) { r60_pf_cut_phase = 4u; return 1u; }
+        return active != 0u;
+    }
+    if (r60_pf_cut_phase == 4u) {
+        if (!cut && !active) r60_pf_cut_phase = 0u;
+        else return 1u;
+    }
+    return 0u;
 }
 static void r60_pf_release(void)
 {
@@ -1014,6 +1183,9 @@ unsigned r60_pkta_words = 736u;                  /* words of packet A the master
 unsigned r60_pkta_cap = 3072u;                   /* packet A's word cap this window (11264 direct) */
 unsigned r60_artmax = 160u;                      /* the walk's art list this window (500 direct) */
 unsigned r60_pktb_words = 752u;                  /* words of packet B (through the palette block when it ships) */
+#ifdef R60_WRAM_PLANES
+unsigned r60_pktb_payload_words;
+#endif
 R60CODE unsigned r60_planes_build(volatile uint16_t *pa, volatile uint16_t *pb,
                                   unsigned row0, unsigned win)
 {
@@ -1033,7 +1205,7 @@ R60CODE unsigned r60_planes_build(volatile uint16_t *pa, volatile uint16_t *pb,
     uint16_t hsB = (uint16_t)((TEXT_U[0x74Du] - 0xC0u) & 0x3FFu);
     uint16_t vsA = (uint16_t)(TEXT_U[0x748u] & 0xFFu);             /* ys mod 256: the NT is 32 rows */
     uint16_t vsB = (uint16_t)(TEXT_U[0x749u] & 0xFFu);
-    unsigned l, p, page_hold = R60_MDHOLD;
+    unsigned l, p, page_hold;
 
     r60_solid_new = 0; r60_solid_ship = 0;
     /* UNDER THE GAME'S BLANK, TWICE THE ROWS (sw168, 2026-10-17). A cut's art reached the
@@ -1073,12 +1245,13 @@ R60CODE unsigned r60_planes_build(volatile uint16_t *pa, volatile uint16_t *pb,
         prev_sel[0] = TEXT_U[0x740u]; prev_sel[1] = TEXT_U[0x741u];
         prev_xs[0] = TEXT_U[0x74Cu]; prev_xs[1] = TEXT_U[0x74Du];
         prev_ys[0] = TEXT_U[0x748u]; prev_ys[1] = TEXT_U[0x749u];
-        /* Keep the explicit two-packet switch transaction even when the game
-         * has already requested a display hold.  The game hold and the page
-         * selector cross CPUs asynchronously; cancelling here can release the
-         * MD plane after only the first half of the new table has landed. */
+        /* A switch under the game hold is filled by the established 14-row
+         * windows.  Do not extend the hold from independently sampled game,
+         * page-owner and selector state: those values cross CPUs at different
+         * times.  The attempted prehold transaction produced incomplete name
+         * tables and palette garbage on MiSTer while remaining clean in ares. */
+        if (R60_DISPHOLD_W != 0u) sw_left = 0;
         r60_sw_active = sw_left;
-        page_hold |= r60_pf_page_hold(ps, r60_sw_active);
         r60_pan_walk(hsA, hsB);
         if (sw_left) {
             r60_walk_rows = (sw_left == 2u) ? 15u : 14u;
@@ -1086,6 +1259,14 @@ R60CODE unsigned r60_planes_build(volatile uint16_t *pa, volatile uint16_t *pb,
             sw_left--;
         }
     }
+    /* Keep only the two packets which make up a live page switch hidden.
+     * This is packet-local state, unlike the retracted prehold which sampled
+     * page owner and game state on different CPUs and blanked ordinary play.
+     * The next ordinary packet releases the MD display after both full-width
+     * halves have reached VRAM. */
+    page_hold = R60_MDHOLD |
+        r60_pf_cut_hold(((uint32_t)TEXT_U[0x740u] << 16) | TEXT_U[0x741u],
+                        r60_sw_active);
     if (r60_id_openwin && --r60_id_openwin == 0u) r60_id_open = 0;
     {   /* a member whose colours left its owner's leaves the family: its cells re-pack deduped */
         unsigned s2;
@@ -1155,6 +1336,10 @@ R60CODE unsigned r60_planes_build(volatile uint16_t *pa, volatile uint16_t *pb,
     pa[3] = hsA; pa[7] = hsB; pa[4] = vsB; pa[6] = vsA;
     pa[5] = (uint16_t)(r60_walk_rows * 64u);
 
+#ifdef R60_WRAM_PLANES
+    r60_pktb_payload_words = r60_pktb_words;
+#endif
+
     /* THE PALETTE, 64 words at offset 688 of B -> CRAM 0-63: every pen's colour read live
      * from its owning (set, pixel) so fades track; a free pen and pen 0 are black. A TILE
      * colour set is EIGHT entries (cset * 8 + pixel; MAME segaic16: color = (data >> 6) &
@@ -1216,7 +1401,9 @@ R60CODE unsigned r60_planes_build(volatile uint16_t *pa, volatile uint16_t *pb,
  * re-sends over the next rotation and the picture heals even where the span was cut short
  * (the FPGA's slower 68K). The pins the old cells held are released as the adoption flush
  * does; the re-sent cells re-pin their slots. Cart-resident: once per timeout. */
-__attribute__((noinline)) void r60_nt_flush(void)
+/* This timeout recovery is cold cart code.  The probe gap has room while the
+ * launcher's low-cart image does not; it runs only after a timed-out FM span. */
+__attribute__((noinline, section(".r60workerprobe"))) void r60_nt_flush(void)
 {
     unsigned i;
     for (i = 0; i < 2u * 2048u; i++) {
@@ -1231,8 +1418,8 @@ void r60_planes_reset(void)
     for (i = 0; i < MD_SLOTS; i++) { md_tag[i] = 0xFFFFFFFFu; md_ref[i] = 0; md_pin[i] = 0; }
     md_tag[MD_BLANK_SLOT] = 0xFFFFFFFEu;        /* never matches a key, never free */
     r60_solid_reset();
-    r60_pf_prehold = 0u;
-    for (i = 0; i < 4096u; i++) r60_nt_shadow[0][i] = 0xFFFFu;   /* both planes: everything differs */
+    r60_pf_cut_phase = 0u; r60_pf_cut_ready = 0u;
+    for (i = 0; i < 4096u; i++) r60_nt_shadow[i >> 11][i & 2047u] = 0xFFFFu;   /* both planes: everything differs */
     for (i = 0; i < 32u; i++) md_dirty[i] = 0;
     for (i = 0; i < NSETS; i++) { r60_set_line[i] = 0; r60_set_bg[i] = 0; r60_mapid[i] = (uint8_t)i; }
     for (i = 0; i < R60_LINES * 16u; i++) r60_lc[i] = 0xFFFFu;
@@ -1501,6 +1688,7 @@ static void r60_drop_stale(void)
 unsigned r60_plan_soft, r60_plan_refused;        /* sw183: 1 = refuse a plan that moves resident lines; the count refused */
 unsigned r60_unlined;                            /* sw276: visible cells the walk skipped because their colour set has no line (counted per window, read by the plan scheduler) */
 unsigned r60_plan_adopted, r60_pal_changes;   /* r60_pal_changes: palette blocks that differed from the last (probe, read by symbol) */                       /* sw246: 1 after a plan re-slotted (every cell re-sends); the display gate reads and clears it */
+__attribute__((noinline, section(".r60worker")))
 void r60_line_plan(void)   /* ROM: runs every 32 windows (sw165: .ramtext is full) */
 {
     static uint16_t hist[NSETS];
@@ -1620,7 +1808,7 @@ void r60_line_plan(void)   /* ROM: runs every 32 windows (sw165: .ramtext is ful
     md_tag[MD_BLANK_SLOT] = 0xFFFFFFFEu;
     r60_solid_reset();
     for (i = 0; i < 32u; i++) md_dirty[i] = 0;
-    for (i = 0; i < 4096u; i++) r60_nt_shadow[0][i] = 0xFFFFu;   /* every cell re-sent with its new slot */
+    for (i = 0; i < 4096u; i++) r60_nt_shadow[i >> 11][i & 2047u] = 0xFFFFu;   /* every cell re-sent with its new slot */
     R60_MAP_SYNC();
 }
 
@@ -1681,7 +1869,7 @@ R60COLD void r60_fill_cells(volatile uint8_t *fbdir, volatile uint8_t *fbovr,
                 if (cx < 0) continue;
                 map = smap + (unsigned)mid[cset] * 8u;
                 base = r60_fill_set[line - 1u] * 16u;
-                px = game_tiles + code * 64u;
+                px = r60_tile_pixels(code);
                 for (k8 = 0; k8 < 8u; k8++) { unsigned m = map[k8]; pen8[k8] = which ? (m ? base + m : r60_fill_set[0] * 16u) : (k8 ? base + m : 0u); }   /* BG pixel 0 with no pen: opaque black (set 7 entry 0 = line 0 pen 0 = black), never through to the MD */
                 for (yy = 0; yy < 8u; yy++) {
                     int y = y0 + (int)yy;
@@ -1689,9 +1877,15 @@ R60COLD void r60_fill_cells(volatile uint8_t *fbdir, volatile uint8_t *fbovr,
                     uint32_t a, b, v0, v1;
                     unsigned off;
                     if (y < 0 || y >= (int)FB_H) continue;
+#ifdef R60_TILES4
+                    a = r60_tile_row(code, yy); b = 0; (void)rw; (void)b;
+                    v0 = (pen8[R60_TPEN(a, 0)] << 24) | (pen8[R60_TPEN(a, 1)] << 16) | (pen8[R60_TPEN(a, 2)] << 8) | pen8[R60_TPEN(a, 3)];
+                    v1 = (pen8[R60_TPEN(a, 4)] << 24) | (pen8[R60_TPEN(a, 5)] << 16) | (pen8[R60_TPEN(a, 6)] << 8) | pen8[R60_TPEN(a, 7)];
+#else
                     a = ((const uint32_t *)rw)[0]; b = ((const uint32_t *)rw)[1];
                     v0 = (pen8[(a >> 24) & 7u] << 24) | (pen8[(a >> 16) & 7u] << 16) | (pen8[(a >> 8) & 7u] << 8) | pen8[a & 7u];
                     v1 = (pen8[(b >> 24) & 7u] << 24) | (pen8[(b >> 16) & 7u] << 16) | (pen8[(b >> 8) & 7u] << 8) | pen8[b & 7u];
+#endif
                     off = (unsigned)y * FB_W + (unsigned)cx;
                     if (!(cx & 3)) {
                         volatile uint32_t *d = (volatile uint32_t *)((which ? fbdir : fbovr) + off);

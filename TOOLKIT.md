@@ -1115,8 +1115,8 @@ gen_sprites.py assumed 128KB ROM pairs (the JP set has 64KB pairs); the
 SH-2 folds GAME_SPR_BANK/GAME_TILE_REMAP now also cover the sprbake
 lookup, the MDSPR key match and the MD-plane residency key (they were
 only on the FB paths).
-`make ship` builds both titles: rom/s16.32x (US, the accepted nocat1
-flag line) and rom/s16_altbeastj.32x (JP, same line).
+(History: `make ship` built both titles as two roms until 2026-11-18. The port is one
+rom with regional modes, built by `make candidate`.)
 Milestone 3 (IN PROGRESS): the JP rom boots and its 68K side tracks the
 JP arcade frame-for-frame in MAME (state byte 0xFFF031 transitions at
 the same frames, layer regs, text name-table and tile-page census equal

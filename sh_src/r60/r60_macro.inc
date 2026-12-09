@@ -21,28 +21,37 @@ static uint8_t r60_mc_probe_bound;
 static int r60_mc_bind(void)
 {
     const uint8_t *data;
+    unsigned patterns = SPRITE_WORKSET_MACRO_PATTERNS;
+    unsigned bytes = SPRITE_WORKSET_MACRO_BYTES;
     if (r60_mc_probe_bound) return 1;
+#ifdef R60_WORKSET_PHASE2
+    if (R60_PAGE_CURRENT == R60_WORKSET_PHASE2_PAGE) {
+        patterns = SPRITE_WORKSET_PHASE2_MACRO_PATTERNS;
+        bytes = SPRITE_WORKSET_PHASE2_MACRO_BYTES;
+    }
+#endif
     /* A page baked without macro packets declares zero patterns: every sprite
      * then takes the ordinary draw. */
-    if (SPRITE_WORKSET_MACRO_PATTERNS == 0u) return 0;
+    if (patterns == 0u) return 0;
     data = (const uint8_t *)SPRITE_WORKSET_MACRO_ADDRESS;
     /* The page baker fully verifies MC1.  Runtime pays only this immutable
      * generated-header identity check; the bounded parser remains the host
      * and future untrusted-input gate. */
     if (r60_mc_u32(data) != 0x4D433100u ||
         (r60_mc_u16(data + 4u) != 1u &&
-         r60_mc_u16(data + 4u) != 2u) ||
-        r60_mc_u16(data + 6u) != SPRITE_WORKSET_MACRO_PATTERNS ||
+         r60_mc_u16(data + 4u) != 2u &&
+         r60_mc_u16(data + 4u) != 3u) ||
+        r60_mc_u16(data + 6u) != patterns ||
         r60_mc_u32(data + 8u) != SPRITE_WORKSET_MACRO_TARGET_KEY ||
-        r60_mc_u32(data + 20u) != SPRITE_WORKSET_MACRO_BYTES)
+        r60_mc_u32(data + 20u) != bytes)
         return 0;
     r60_mc_probe_view.data = data;
-    r60_mc_probe_view.bytes = SPRITE_WORKSET_MACRO_BYTES;
+    r60_mc_probe_view.bytes = bytes;
     r60_mc_probe_view.target_key = SPRITE_WORKSET_MACRO_TARGET_KEY;
-    r60_mc_probe_view.patterns = SPRITE_WORKSET_MACRO_PATTERNS;
+    r60_mc_probe_view.patterns = patterns;
     r60_mc_probe_view.directory_offset = 32u;
     r60_mc_probe_view.body_offset = 32u +
-        SPRITE_WORKSET_MACRO_PATTERNS * 12u;
+        patterns * 12u;
     r60_mc_probe_view.version = r60_mc_u16(data + 4u);
     r60_mc_probe_view.asset_offset = r60_mc_u32(data + 24u);
     r60_mc_probe_view.asset_bytes = r60_mc_u32(data + 28u);
@@ -228,21 +237,40 @@ static __attribute__((noinline)) void r60_mc_probe(
  * stats: attempts, admissions, complete plans, patterns drawn, records drawn,
  * impossible post-plan failures, packet stores, KEEP barriers. */
 static volatile uint32_t r60_mc_live_stat[8];
-#if SPRITE_WORKSET_MACRO_MAX_RECORDS == 0 || SPRITE_WORKSET_MACRO_MAX_RECORDS >= 64
+#ifdef R60_WORKSET_PHASE2
+#define R60_MC_MAX_RECORDS \
+    (SPRITE_WORKSET_PHASE2_MACRO_MAX_RECORDS > SPRITE_WORKSET_MACRO_MAX_RECORDS ? \
+     SPRITE_WORKSET_PHASE2_MACRO_MAX_RECORDS : SPRITE_WORKSET_MACRO_MAX_RECORDS)
+#else
+#define R60_MC_MAX_RECORDS SPRITE_WORKSET_MACRO_MAX_RECORDS
+#endif
+#if R60_MC_MAX_RECORDS == 0 || R60_MC_MAX_RECORDS >= 64
 #error "generated macro record bound is invalid"
 #endif
 static r60_mc_record
-    r60_mc_live_records[SPRITE_WORKSET_MACRO_MAX_RECORDS];
+    r60_mc_live_records[R60_MC_MAX_RECORDS];
 static r60_mc_metadata
-    r60_mc_live_metadata[SPRITE_WORKSET_MACRO_MAX_RECORDS];
+    r60_mc_live_metadata[R60_MC_MAX_RECORDS];
 static uint8_t r60_mc_live_first, r60_mc_live_count, r60_mc_live_active;
 static uint8_t r60_mc_live_skip_first, r60_mc_live_skip_count;
 static volatile uint32_t r60_mc_live_enabled = R60_SPRITE_MACRO_LIVE_INITIAL;
+
+/* A mapped page keeps the same virtual addresses but may carry a different
+ * immutable MC1 directory.  Drop every retained directory/plan identity at
+ * the generation boundary before the next renderer pass can inspect it. */
+static inline void r60_mc_page_changed(void)
+{
+    r60_mc_probe_bound = 0u;
+    r60_mc_live_first = r60_mc_live_count = r60_mc_live_active = 0u;
+    r60_mc_live_skip_first = r60_mc_live_skip_count = 0u;
+}
 
 /* These pure immutable-data helpers execute from the page-7 code reservation.
  * The caller holds the same working-set lease that makes their packet data
  * visible, so no additional mapping transition is needed. */
 extern unsigned r60_mc_code_draw_packet_ready(
+    const r60_mc_record *, unsigned, unsigned, volatile uint32_t *);
+extern unsigned r60_mc_code_draw_packet_any_ready(
     const r60_mc_record *, unsigned, unsigned, volatile uint32_t *);
 extern int r60_mc_code_admit(const r60_mc_view *,
                              const volatile uint16_t *, unsigned, unsigned,
@@ -358,10 +386,11 @@ static __attribute__((noinline)) int r60_mc_draw_live(
     mr = &r60_mc_live_records[local];
     mm = &r60_mc_live_metadata[local];
     ks_cur = index;
-    if (mr->packet)
-        stores = r60_mc_code_draw_packet_ready(
-            mr, r60_xo, (unsigned)(R60_BANK_OF(mr->palette) << 4),
-            (volatile uint32_t *)FB_OVR(0));
+    if (mr->packet) {
+        unsigned palette = (unsigned)(R60_BANK_OF(mr->palette) << 4);
+        stores = r60_mc_code_draw_packet_any_ready(
+            mr, r60_xo, palette, (volatile uint32_t *)FB_OVR(0));
+    }
     r60_mc_live_stat[6] += stores;
     r60_rowpix += mm->pixels;
     r60_last_box[0] = mm->x0; r60_last_box[1] = mm->x1;

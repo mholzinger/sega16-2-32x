@@ -43,7 +43,6 @@ CPORT_STUB_WAIT = wait_frame_flag
 ifdef PORTMAIN
 CPORT_ROOTS_SET = $(CPORT_ROOTS_BASE),frame_rotated$(if $(PORTBOOT),$(COMMA)$(GAME_CPORT_BOOT_ROOT))
 CPORT_STUB_WAIT = $(GAME_CPORT_STUBS)
-SHCCFLAGS += -DPORT_MAINLOOP
 else
 CPORT_ROOTS_SET = $(CPORT_ROOTS_BASE)
 endif
@@ -181,6 +180,11 @@ endif
 ifdef PORTGODMODE
 SHCCFLAGS += -DPORT_GODMODE
 endif
+# PORTFORM=N [PORTFORMTICK=T] = MEASUREMENT ONLY: raise P1's target form to N from game tick T
+# (sh_src/port_l2.c), so a short tape meets the transformation cut. Arcade twin: GD_FORM.
+ifdef PORTFORM
+SHCCFLAGS += -DPORT_FORM=$(PORTFORM) $(if $(PORTFORMTICK),-DPORT_FORM_TICK=$(PORTFORMTICK))
+endif
 # PORTTAPEPAD=<tape.csv> PORTTAPEARCADE=<arcade corpus dir> = MEASUREMENT ONLY: the input
 # tape compiled into the rom and applied by game frame at each tick (sh_src/port_l2.c
 # l2m_io_tape), because ares injects input per wall frame and lands it 0-1 game frames late.
@@ -228,7 +232,6 @@ endif
 # the main loop's closure is 716 functions and does not fit .portcode at -O2.
 ifdef PORTOS
 CPORT_OPT_SET = -Os
-SHCCFLAGS += -DPORT_OS
 else
 CPORT_OPT_SET = -O2
 endif

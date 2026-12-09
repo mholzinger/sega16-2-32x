@@ -6777,16 +6777,17 @@ uint clamp_y_velocity()
 
 /* WARNING: Globals starting with '_' overlap smaller symbols at the same address */
 
-uint rng_next()
+uint rng_next(void)
 {
-  if (_DAT_fffff014 == 0) {
-    _DAT_fffff014 = 0x2a6d365a;
-  }
-  _DAT_fffff014 = _DAT_fffff014 * 0x29;
-  _DAT_fffff014 =
-       (uint)(ushort)((short)(_DAT_fffff014 >> 0x10) + (short)_DAT_fffff014) << 0x10 |
-       _DAT_fffff014 & 0xffff;
-  return 0;
+  uint old_state = _DAT_fffff014;
+  uint product;
+  ushort folded;
+
+  if (old_state == 0) old_state = 0x2a6d365a;
+  product = old_state * 0x29;
+  folded = (ushort)((ushort)product + (ushort)(product >> 0x10));
+  _DAT_fffff014 = ((uint)folded << 0x10) | (product & 0xffff);
+  return (old_state & 0xffff0000) | folded;
 }
 
 
@@ -83193,7 +83194,7 @@ uint FUN_00017774(int p_A4,undefined2 *p_A5)
   uVar1 = p_A5[2];
   unaff_A6[8] = uVar1;
   unaff_A6[0x22] = uVar1;
-  ST32((unaff_A6 + 0x18), (*(undefined4 *)(p_A5 + 3)));
+  ST32((unaff_A6 + 0x18), LD32U((p_A5 + 3)));
   unaff_A6[0x24] = 0;
   unaff_A6[0x1f] = 0x708;
   hitbox_a_expand();
@@ -85489,7 +85490,7 @@ uint FUN_000180c2(int p_A4,undefined2 *p_A5)
   unaff_A6[8] = p_A5[2];
   unaff_A6[0x20] = unaff_A6[6];
   unaff_A6[0x22] = unaff_A6[8];
-  ST32((unaff_A6 + 0x18), (*(undefined4 *)(p_A5 + 3)));
+  ST32((unaff_A6 + 0x18), LD32U((p_A5 + 3)));
   unaff_A6[0x1f] = 0x708;
   unaff_A6[0x24] = 0;
   hitbox_a_expand();

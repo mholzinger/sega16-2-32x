@@ -141,7 +141,8 @@ sh/smoke68k.h: tools/bin2h.py port/smoke68k.bin sh/smoke_data.h $(AMBIENCE) $(RO
 port/port_entry.o: sh/smoke68k.h
 port/cabinet.o: $(CABDATA) sh/gen_tables.h
 port/doors.o: $(DOORDATA) sh/gen_tables.h
-port/poly.o port/m_main.o port/s_main.o port/port_video.o: sh/gen_tables.h
+# every unit that includes sh/fx.h needs the tables; a fresh tree failed on port_entry.o without this
+$(filter-out port/libmem.o,$(PORTOBJS)): sh/gen_tables.h
 port/libmem.o: sh/libmem.c
 	@mkdir -p port
 	@$(SHCC) $(PORTFLAGS) -fno-builtin -c $< -o $@

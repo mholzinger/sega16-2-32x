@@ -64,7 +64,9 @@ if command -v cppcheck >/dev/null; then
            --platform=unix32 --std=c99 -q --max-configs=1
            --template={severity}:{id}:{file}:{line}: {message}"
   # shellcheck disable=SC2086
-  cppcheck $CPPARGS $SHDEFS -I sh_src -I sh_src/r60 $SHFILES 2>"$TMP/cc_sh"
+  # -I build/port/sh_src: the generated headers (r60_workingset_data.h, game_cfg.h) exist only
+  # in the build tree; without them the checked configuration stops at an #error
+  cppcheck $CPPARGS $SHDEFS -I sh_src -I sh_src/r60 -I build/port/sh_src $SHFILES 2>"$TMP/cc_sh"
   # shellcheck disable=SC2086
   cppcheck $CPPARGS $MDDEFS -I md_src md_src/*.c 2>"$TMP/cc_md"
   cat "$TMP/cc_sh" "$TMP/cc_md" > "$TMP/cc"

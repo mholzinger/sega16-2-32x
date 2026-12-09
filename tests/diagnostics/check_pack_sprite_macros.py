@@ -67,6 +67,40 @@ class PackSpriteMacrosTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             packer.verify(corrupt)
 
+    def test_compressed_pool_round_trip_and_bounds(self):
+        patterns = self.patterns + [dict(first_tick=20, frequency=2,
+                                         records=[(48, 20, 22, 1, 2),
+                                                  (52, 20, 22, 1, 3)])]
+        compressed, report = packer.pack_patterns_compressed(
+            patterns, KEY, self.poses, 8192)
+        self.assertEqual(packer.verify(compressed), 2)
+        self.assertEqual(struct.unpack_from('>H', compressed, 4)[0], 3)
+        self.assertEqual(report['patterns'], 2)
+        self.assertEqual(report['packed_pixels_per_word'], 4)
+
+        _fingerprint, pattern_at, _size = struct.unpack_from(
+            '>III', compressed, 32)
+        fields = struct.unpack_from('>hhHBBhhIIHH', compressed,
+                                    pattern_at + 16)
+        packet_at, raw_bytes = fields[7:9]
+        packet, stored = packer.verify_compressed_packet(
+            compressed, packet_at, raw_bytes)
+        self.assertGreater(stored, 12)
+        self.assertEqual(struct.unpack_from('>HH', packet),
+                         struct.unpack_from('>HH', compressed,
+                                            packet_at + 8))
+
+        corrupt = bytearray(compressed)
+        # Pen 15 is reserved and cannot appear in a packed owner packet.
+        corrupt[packet_at + 12 + 2] = 0xFF
+        with self.assertRaisesRegex(ValueError, 'compressed packet'):
+            packer.verify(corrupt)
+
+        corrupt = bytearray(compressed)
+        struct.pack_into('>I', corrupt, packet_at + 8, len(corrupt))
+        with self.assertRaisesRegex(ValueError, 'compressed packet'):
+            packer.verify(corrupt)
+
     def test_corrupt_packet_and_directory_are_rejected(self):
         blob, _ = packer.pack_patterns(self.patterns, KEY, self.poses, 4096)
         corrupt = bytearray(blob)
@@ -110,6 +144,30 @@ class PackSpriteMacrosTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'admits no'):
             packer.pack_patterns(self.patterns, KEY, self.poses, 4096,
                                  min_saved_stores=1000)
+
+    def test_tick_weight_changes_policy_not_capture_count(self):
+        self.assertEqual(packer.selection_tick_weights(
+            ['10:19=3', '20:29=7']), [(10, 19, 3), (20, 29, 7)])
+        with self.assertRaisesRegex(ValueError, 'must not overlap'):
+            packer.selection_tick_weights(['10:20=3', '20:29=7'])
+
+        first = dict(first_tick=10, frequency=1,
+                     selection_frequency=1,
+                     records=[(40, 20, 22, 1, 2),
+                              (44, 20, 22, 1, 3)])
+        second = dict(first_tick=20, frequency=1,
+                      selection_frequency=10,
+                      records=[(80, 20, 22, 1, 2),
+                               (84, 20, 22, 1, 3)])
+        one, _report = packer.pack_patterns_compressed(
+            [first], KEY, self.poses, 8192)
+        selected, report = packer.pack_patterns_compressed(
+            [first, second], KEY, self.poses, len(one))
+        self.assertEqual(len(selected), len(one))
+        self.assertEqual(report['patterns'], 1)
+        self.assertEqual(report['captured_frames'], 1)
+        self.assertEqual(report['selection_frames'], 10)
+        self.assertEqual(report['selected'][0]['first_tick'], 20)
 
     def test_current_serialized_patterns_match_full_scalar_surfaces(self):
         """Replay every selected real pattern, including interleaved punches."""

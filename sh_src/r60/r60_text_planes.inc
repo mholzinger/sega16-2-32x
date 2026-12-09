@@ -32,9 +32,14 @@
  * they describe the same frame as the sprites, which this keeps. */
 /* THE PLANE PACKETS ARE FRAMEBUFFER STORES TOO, so they take the same window as every
  * other store the master makes: cached write-through, not the uncached alias. */
+#ifdef R60_WRAM_PLANES
+#include "r60_wram_planes.h"
+#endif
 #define R60_PKT_A     ((volatile uint16_t *)(FB_WBASE + 0x17000u))  /* 68K 0x857000 (was 0x1E000): a FAT window is 3072 words, 0x17000..0x18800, above the canvas end 0x11E00 and below B at 0x1E800. The 68K's consume call is in md_src/r60_shim.h, not only md_main.c (sw102 moved md_main.c alone and consumed 0 A packets) */
 #define R60_PKT_B     ((volatile uint16_t *)(FB_WBASE + 0x1E800u))  /* 68K 0x85E800 */
 #define R60_PKT_A_U   ((const volatile uint16_t *)0x24017000u)      /* reads: uncached */
+#define R60_PKT_B_U   ((const volatile uint16_t *)0x2401E800u)
+extern unsigned r60_pf_cut_phase;
 /* THE ODD HOLD PACKET OFF THE CANVAS (R60PKTODDHI, 2026-10-24). At 0x11800 it overlapped the canvas
  * (rows 222-223 end at 0x11C00, the spill at 0x11E00): every odd direct packet left its words as
  * pixels on the bottom two lines of the bank it landed in, which no sprite clear removes (ares,
@@ -64,6 +69,7 @@ static uint16_t r60_stage_nxt;
 #define R60_ARTMAX_DIRECT 500u
 
 extern void r60_line_plan(void);
+extern void r60_plan_schedule(unsigned held, unsigned win);
 /* THE PACKETS ARE BUILT ON THE MASTER AFTER ITS TICK into SDRAM staging (two parities,
  * A and B, 768 words each) and COPIED into the framebuffer by the slave in its window:
  * the walk on the slave pushed its pass past the vint (sw13: window 24 lines, 0.77
@@ -73,12 +79,17 @@ extern void r60_line_plan(void);
  * slave's copy caps it at 376 longs), so 2 x 2304 words of B were never touched. The 9,216
  * bytes go to the hot set's SDRAM region above .bss (mars.ld .ramtext2). */
 #define R60_PKTB_STAGE_WORDS 768u
+#define R60_PKT_RETURN 0x0400u             /* SH-2 only: keep this packet's framebuffer bank through the MD span */
 static uint16_t r60_pkt_stage_a[2][3072] __attribute__((aligned(16)));   /* A may be FAT (3072 words, r60_planes.c R60_PKTA_CAP) */
 static uint16_t r60_pkt_stage_b[2][R60_PKTB_STAGE_WORDS] __attribute__((aligned(16)));   /* B uses 752 */
 _Static_assert(376u * 2u <= R60_PKTB_STAGE_WORDS && 688u + 64u <= R60_PKTB_STAGE_WORDS,
                "packet B's staging must hold the slave's 376-long copy and the palette block at 688");
 static unsigned r60_pkta_len_mem[4];              /* [0..1] A words per parity, [2..3] B words */
 #define R60_PKTA_LEN ((volatile unsigned *)((uint32_t)r60_pkta_len_mem | 0x20000000u))   /* words of packet A per staging parity (uncached: written by the master, read by the slave) */
+#ifdef R60_WRAM_PLANES
+static uint16_t r60_pktb_payload_mem[2];
+#define R60_PKTB_PAYLOAD ((volatile uint16_t *)((uintptr_t)r60_pktb_payload_mem | 0x20000000u))
+#endif
 #define R60_PKTSTAGE(par, k) ((volatile uint16_t *)((uint32_t)((k) ? r60_pkt_stage_b[(par) & 1u] : r60_pkt_stage_a[(par) & 1u]) | 0x20000000u))
 #define R60_PKTSEQ    (*(volatile uint16_t *)0x26028E3Au)
 #define R60_PKTDONE   (*(volatile uint16_t *)0x26028E3Cu)   /* the one the slave last copied */
@@ -239,7 +250,13 @@ __attribute__((noinline)) static void r60_text_plan(void)
         unsigned lutpals = 0;
         if (!pm_init) {
             unsigned c2, k;
-            for (c2 = 0; c2 < 512u; c2++) { unsigned m = 0; for (k = 0; k < 64u; k++) m |= 1u << (game_tiles[c2 * 64u + k] & 7u); penmask[c2] = (uint8_t)m; }
+
+#ifdef R60_TILES4
+            for (c2 = 0; c2 < 512u; c2++) { unsigned m = 0; const uint8_t *tile = r60_tile_pixels(c2); for (k = 0; k < 32u; k++) { unsigned v = tile[k]; m |= (1u << ((v >> 4) & 7u)) | (1u << (v & 7u)); } penmask[c2] = (uint8_t)m; }
+#else
+            for (c2 = 0; c2 < 512u; c2++) { const uint8_t *tile = r60_tile_pixels(c2); unsigned m = 0; for (k = 0; k < 64u; k++) m |= 1u << (tile[k] & 7u); penmask[c2] = (uint8_t)m; }
+#endif
+
             for (s = 0; s < R60_POOLN; s++) { users[s] = 0; slotcol[s] = 0xFFFEu; }
             for (pr = 0; pr < 64u; pr++) { pair_slot[pr] = 0xFFu; lut_shadow[pr] = 0; }
             pm_init = 1;
@@ -410,13 +427,16 @@ R60CODE static void r60_planes_prepare(void)
         if (m) R60_CRAMMASK_W |= (uint16_t)m;
     }
     {
-        static unsigned plan_quiet, plan_hard_quiet, plan_hard_wait, plan_hard_last;
-        extern unsigned r60_unlined;
-        if (plan_hard_quiet) plan_hard_quiet--;
         unsigned held = R60_DISPHOLD && !r60_bulk_hold;
         { extern void r60_pix_track(void); r60_pix_track(); }   /* 2026-10-25: per (set, pixel) colour stability, every window (r60_planes.c) */
         /* sw283: ran only under R60_PENIDX, which no candidate carries, so no pen was ever recoloured or split on the line (the crystal ball's one-pen picture, Mike's sw282.bs3: DIAG2[13] = 0). */
-        if ((win & 3u) == 2u) { extern void r60_recolour_pens(void); r60_recolour_pens(); }   /* a palette write is a CRAM write, not new art; every 4th window: every window cost 9% of the windows and 4 frames at the cuts (sw283) */
+        /* The transformation flame advances every two game frames.  Reconcile
+         * pens every window only during its bounded atomic transaction; the
+         * measured one-in-four cadence remains unchanged in ordinary play. */
+        if (r60_pf_cut_phase || (win & 3u) == 2u) {
+            extern void r60_recolour_pens(void);
+            r60_recolour_pens();
+        }
         /* THE PLAN COMES FIRST (sw172): with the direct packets a cut's art is in by window 2-3,
          * and the plan at window 4 re-marked every slot it had moved -- the eye's name tables
          * emptied from 1126 to 602 real cells after the plan and never refilled with the display
@@ -428,24 +448,13 @@ R60CODE static void r60_planes_prepare(void)
          * window's plan corrects it, and a flush behind the blank costs nothing visible) and the
          * direct fill runs with it; the plan at the first window after enable is the one that
          * must find nothing to change. */
-        if (held) { if (R60_GATE_SINCE == 1u || (R60_GATE_SINCE == 0u && (win & 3u) == 0u)) { uint32_t _f1 = R60_DIAG[0]; r60_line_plan(); r60_census[6] += (uint16_t)(R60_DIAG[0] - _f1); } plan_quiet = 32u; }   /* sw195: a plan is 1-2 vints (census [6]); every fourth blank window and the first after enable */
-        else if (plan_quiet) plan_quiet--;
-        else if (r60_unlined >= 16u && !plan_hard_quiet) {
-            /* BACKOFF: a hard plan that did not lower the unlined count could not help (the scene uses
-             * more sets than four lines hold, the splash's 800 tiles): wait twice as long each time, up
-             * to 256 windows; one that helped resets to 8. The attract soak fired 604 hard plans in 30k
-             * vints without it (sw276), none of them moving a gate. */
-            plan_hard_quiet = (plan_hard_last && r60_unlined >= plan_hard_last) ? (plan_hard_wait < 256u ? plan_hard_wait * 2u : 256u) : 8u;
-            plan_hard_wait = plan_hard_quiet; plan_hard_last = r60_unlined;
-            r60_line_plan(); R60_DIAG2[14]++;
-        }   /* sw276: A SCENE THAT ARRIVES AFTER ITS BLANK. The crystal-ball
+        r60_plan_schedule(held, win);
+        /* sw276: A SCENE THAT ARRIVES AFTER ITS BLANK. The crystal-ball
                                                                           * picture (page 5, 254 cells, colour sets 72-75) is written in the frame the game re-enables
                                                                           * the display, so the blank's plans never see its sets, the soft plan refuses to line them,
                                                                           * and the walk skipped every picture cell for the whole scene (Mike's sw275.bs2: 578 free
                                                                           * slots, 0 holding a picture code, a flat magenta disc). 16 unlined visible cells in one
                                                                           * window = a set that is on screen and has no line: plan hard once, then wait 8 windows. */
-        else if ((win & 31u) == 1u) { extern unsigned r60_plan_soft; r60_plan_soft = 1u; r60_line_plan(); r60_plan_soft = 0u; }   /* sw183: with the display up a plan that would move lines is refused (the eye pan f1392: ten frames of wrong palette lines) */
-        r60_unlined = 0;                         /* counted afresh by this window's walk */
     }
     {   /* the display gate, decided before the packet so bit 13 rides this window */
         /* HOLES ON SCREEN = the cells blanked for want of art over the last five windows
@@ -528,7 +537,24 @@ R60CODE static void r60_planes_prepare(void)
     }
     MBTS(2);
     { uint32_t _f0 = R60_DIAG[0];
+#ifdef R60_CUT_FLIP
+      static unsigned protect_first_play_packet;
+      unsigned was_leaving = r60_pf_cut_phase == 4u;
+#endif
       R60_DIAG2[6] = r60_planes_build(sa, sb, row0, win);
+#ifdef R60_WRAM_PLANES
+      { extern unsigned r60_pktb_payload_words;
+        R60_PKTB_PAYLOAD[nxt & 1u] = (uint16_t)r60_pktb_payload_words; }
+#endif
+#ifdef R60_CUT_FLIP
+      /* The release can finish before the steady renderer has sent the next
+       * changed rows. Protect that first play packet as well. Count builds
+       * here so a repeated send of the release cannot consume the extension. */
+      if (was_leaving || r60_pf_cut_phase == 4u ||
+          (protect_first_play_packet && !r60_pf_cut_phase))
+          sb[1] |= R60_PKT_RETURN;
+      protect_first_play_packet = was_leaving && !r60_pf_cut_phase;
+#endif
       MBTS(3);
       R60_BUILD_T = (uint16_t)(R60_DIAG[0] - _f0); if (R60_BUILD_T > R60_BUILD_TMAX) R60_BUILD_TMAX = R60_BUILD_T;   /* census: the walk + art of this window in VINTS (the FRT form wrapped at 1.36 frames, sw193) */
       r60_census[7] += R60_BUILD_T; }
@@ -576,7 +602,19 @@ __attribute__((noinline)) static void r60_refresh_viewport(void)
     }
 }
 
-R60CODE static void r60_publish_planes(void)
+#ifdef R60_CUT_CENSUS
+static unsigned r60_cut_publish_flags;
+static volatile unsigned r60_cut_trace_state;  /* slave-owned: 0 wait, 1 return, 2 frozen */
+#endif
+
+/* Both return probes enlarge the primary boot copy. Run publication from the
+ * secondary SDRAM code region to stay within the original memory limits. */
+#if defined(R60_CUT_CENSUS) || defined(R60_CUT_FLIP)
+__attribute__((noinline, section(".ramtext2")))
+#else
+R60CODE
+#endif
+static void r60_publish_planes(void)
 {
     {   /* the slave: copy the staged packets into the framebuffer, 2 x 376 longwords.
         * 368 (736 words) cut the palette block, words 688-751, at word 736: MD line 3
@@ -587,7 +625,39 @@ R60CODE static void r60_publish_planes(void)
         const volatile uint32_t *sb = (const volatile uint32_t *)R60_PKTSTAGE(seq, 1);
         volatile uint32_t *da = (volatile uint32_t *)R60_PKT_A, *db = (volatile uint32_t *)R60_PKT_B;
         unsigned i;
-        if (seq != R60_PKTDONE && R60_PKT_A_U[0] == 0xB6B6u) R60_DIAG[10]++;   /* a NEW packet lands on one the 68K has not taken (probe 2026-10-15) */
+        /* During an atomic beast-cut switch the walk has already advanced
+         * r60_nt_shadow for this staged packet.  Do not overwrite an older
+         * framebuffer packet before the 68K clears both markers: losing
+         * either half would turn that shadow into a false promise, so the
+         * missing rows would never be sent again.  Leave PKTDONE behind to
+         * retry this immutable staging slot.  Outside that scoped transaction
+         * retain the established renderer cadence. */
+#ifdef R60_CUT_CENSUS
+        if (r60_pf_cut_phase == 4u || r60_cut_trace_state == 1u) {
+            r60_cut_publish_flags =
+                (R60_PKT_A_U[0] == 0xB6B6u ? 0x0010u : 0u) |
+                (R60_PKT_B_U[0] == 0xB6B6u ? 0x0020u : 0u) |
+                (seq != R60_PKTDONE ? 0x0040u : 0u);
+        }
+#endif
+#ifdef R60_WRAM_PLANES
+        if (!R60_DISPHOLD && seq == R60_PKTDONE) return;
+#endif
+        if ((r60_pf_cut_phase
+#ifdef R60_WRAM_PLANES
+             || !R60_DISPHOLD
+#endif
+#ifdef R60_CUT_FLIP
+             || (R60_PKTSTAGE(seq, 1)[1] & R60_PKT_RETURN)
+#endif
+            ) && seq != R60_PKTDONE &&
+            (R60_PKT_A_U[0] == 0xB6B6u || R60_PKT_B_U[0] == 0xB6B6u)) {
+#ifdef R60_CUT_CENSUS
+            r60_cut_publish_flags |= 0x0080u;
+#endif
+            R60_DIAG[10]++;
+            return;
+        }
         { unsigned la = R60_PKTA_LEN[seq & 1u], na, nbw = (R60_PKTA_LEN[2u + (seq & 1u)] + 1u) / 2u;   /* the slave copies: uncached, per parity, exact lengths */
           if (la & R60_PKTA_DIRECT) na = 0; else
           { na = (la + 1u) / 2u; if (na < 8u) na = 8u; if (na > 1536u) na = 1536u; }
@@ -597,6 +667,18 @@ R60CODE static void r60_publish_planes(void)
           if (!R60_DISPHOLD
               && !(la & R60_PKTA_DIRECT)
           ) r60_refresh_viewport();
+#ifdef R60_WRAM_PLANES
+          unsigned prefix = R60_PKTB_PAYLOAD[seq & 1u];
+          if (!R60_DISPHOLD && !(la & R60_PKTA_DIRECT) &&
+              !(R60_PKT_B[1] & (0x2000u | R60_PKT_RETURN)) &&
+              na * 2u <= R60_WRAM_PLANES_A_MAX &&
+              prefix >= 8u && prefix <= R60_WRAM_PLANES_PALETTE) {
+              volatile uint16_t *sizes = (volatile uint16_t *)R60_WRAM_PLANES_DESC_SH2;
+              sizes[0] = (uint16_t)(R60_PKT_A[1] & 0x1000u ? 8u : na * 2u);
+              sizes[1] = (uint16_t)prefix;
+              R60_PKT_B[1] |= R60_WRAM_PLANES_FLAG;
+          }
+#endif
         }
         R60_PKTDONE = seq;
         return;

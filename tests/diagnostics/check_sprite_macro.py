@@ -47,6 +47,19 @@ def main():
             capture = Path(tmp) / 'shared-sprite-table.bin'
             capture.write_bytes(bytes.fromhex(row['sdram:0x28400:0x400']))
             subprocess.run([str(exe), str(shared), str(capture)], check=True)
+        compressed = ROOT/'build/art-pressure/current-smoke-n4.mc1'
+        compressed_report = compressed.with_suffix('.json')
+        compressed_corpus = ROOT/'build/art-pressure/tgmblockg01-sprites.csv'
+        if (compressed.is_file() and compressed_report.is_file() and
+                compressed_corpus.is_file()):
+            subprocess.run([str(exe), str(compressed)], check=True)
+            tick = json.loads(compressed_report.read_text())['selected'][0]['first_tick']
+            with compressed_corpus.open(newline='') as source:
+                row = next(item for item in csv.DictReader(source)
+                           if int(item['frame']) == tick)
+            capture = Path(tmp) / 'compressed-sprite-table.bin'
+            capture.write_bytes(bytes.fromhex(row['sdram:0x28400:0x400']))
+            subprocess.run([str(exe), str(compressed), str(capture)], check=True)
     print('sprite macro decoder: PASS')
 
 

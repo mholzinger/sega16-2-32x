@@ -15,6 +15,7 @@ import tempfile
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'tools'))
 from bake_zoom import pack
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).parent)); from srctext import expanded
 
 
 def words(count,flip,pattern,row):
@@ -147,9 +148,9 @@ def main():
                 for b in real_fixtures(args.atlas,args.sprites,count):f.write(b);count+=1
             f.seek(4);f.write(struct.pack('>I',count))
         exe=d/'oracle'
-        main=(ROOT/'sh_src/r60/r60_main.c').read_text()
+        main=expanded(ROOT/'sh_src/r60/r60_main.c')
         start=main.index('    r60_bk_stat[3] += nrows;',main.index('static R60BKCODE unsigned r60_bk_sprite('))
-        end=main.index('    return 1;\n}\n#endif /* R60_BAKEART */',start)
+        end=main.index('    return 1;\n}\n',start)   # the function's end (its R60_BAKEART guard is resolved)
         (d/'r60_clip_postcopy.inc').write_text(main[start:end])
         subprocess.run([os.environ.get('CC','clang'),'-std=c99','-O2','-g','-Wall','-Wextra',
                         '-Werror',*(['-DR60_WC_SHARED=1'] if args.shared else []),'-fsanitize=address,undefined','-fno-sanitize-recover=all',

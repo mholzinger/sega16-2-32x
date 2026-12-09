@@ -12,7 +12,9 @@
 ! read slot 7.
 .ifdef R60_WORKSET_CODE
 .ifndef CART_SSF
-.error "R60_WORKSET_CODE requires CART_SSF"
+.ifndef CART_FLAT
+.error "R60_WORKSET_CODE requires CART_SSF or CART_FLAT"
+.endif
 .endif
 .ifndef R60_WORKSET
 .error "R60_WORKSET_CODE requires R60_WORKSET"
@@ -23,7 +25,6 @@
 .endif
 .endif
 .endif
-.ifdef CART_SSF
 .ifdef R60_WORKSET
 		! Physical page 7 is distinct from the normal logical slot-7 level pages.
 		! Runtime reads this data only after the quiescent mapper acknowledges 7.
@@ -41,13 +42,18 @@ _sprite_workset_page:
 		.incbin "r60_workingset.bin"
 .endif
 .endif
+.ifdef CART_SSF
 		.section .pages,"a"
 		.global _pages_blob
 _pages_blob:
 .ifdef R60_SOUND
 		.global _sound_page
 _sound_page:
+.ifdef R60_SOUND_PAGES
+		.incbin "sound_p8.bin"
+.else
 		.incbin "sound.bin"
+.endif
 .ifdef R60_BAKEART
 		! window 0 of the baked art (R60BAKEART): the index + frames in the tail of page 8,
 		! 16-aligned after the music blob. The Makefile derives its SH-2 address from
@@ -64,19 +70,31 @@ _artbake_win0:
 		! (tools/bake_art.py --pages). The 68K pages slot 7 to 8 + level; page 8 = level 1.
 		! (unrolled: gas does not substitute an .irp parameter inside a quoted file name)
 .if ARTBAKE_PAGES > 1
+.ifdef R60_SOUND_PAGES
+		.incbin "sound_p9.bin"
+.else
 		.incbin "sound.bin"
+.endif
 		.balign	16, 0xFF
 		.incbin "artbake_p9.bin"
 		.balign	0x80000, 0xFF
 .endif
 .if ARTBAKE_PAGES > 2
+.ifdef R60_SOUND_PAGES
+		.incbin "sound_p10.bin"
+.else
 		.incbin "sound.bin"
+.endif
 		.balign	16, 0xFF
 		.incbin "artbake_p10.bin"
 		.balign	0x80000, 0xFF
 .endif
 .if ARTBAKE_PAGES > 3
+.ifdef R60_SOUND_PAGES
+		.incbin "sound_p11.bin"
+.else
 		.incbin "sound.bin"
+.endif
 		.balign	16, 0xFF
 		.incbin "artbake_p11.bin"
 		.balign	0x80000, 0xFF
@@ -92,6 +110,23 @@ _artbake_win0:
 		.fill	0x80000,1,0xFF
 .endif
 .endif
+.ifdef R60_WORKSET_PHASE2
+		! A second slot-7 image for the title's second renderer stress phase.
+		! The atlas/layout are identical to page 7; only the MC1 pool differs.
+		! Overlay the checked no-relocation code closure at the same virtual
+		! offset, since the baker deliberately reserves that region as 0xFF.
+		.section .pages,"a"
+		.balign	0x80000, 0xFF
+		.global _sprite_workset_phase2_page
+_sprite_workset_phase2_page:
+		.incbin "r60_workingset_phase2.bin",0,(0x80000-64-R60_WORKSET_CODE)
+_sprite_workset_phase2_code:
+		.incbin "r60/r60_sprite_blocks_code.bin"
+		.fill	R60_WORKSET_CODE-(.-_sprite_workset_phase2_code),1,0xFF
+		.incbin "r60_workingset_phase2.bin",(0x80000-64),64
+		.global _r60_workset_phase2_page_number
+		.set _r60_workset_phase2_page_number,R60_WORKSET_PHASE2_PAGE
+.endif
 .ifdef LAUNCHER
 		! THE LAUNCHER'S PAGE (LAUNCHER=1, tools/launcher_page.py): the page after the last
 		! game page, wherever the game's layout ends. Its number is derived from this label
@@ -102,8 +137,13 @@ _artbake_win0:
 		.global _launcher_page_blob
 _launcher_page_blob:
 		! the music blob first, at the offsets every slot-7 page has it (see the per-level
-		! pages above): the 68K's vblank reads it whatever page is showing
+		! pages above): the 68K's vblank reads it whatever page is showing. Under per-page
+		! music the 68K reads this page with page 8's offsets (md_src/md_sound.c).
+.ifdef R60_SOUND_PAGES
+		.incbin "sound_p8.bin"
+.else
 		.incbin "sound.bin"
+.endif
 		.if (. - _launcher_page_blob) > LAUNCHER_BASE
 		.error "sound.bin reaches the launcher at LAUNCHER_BASE: raise it in the Makefile and in introlab/sh/port.ld"
 		.endif

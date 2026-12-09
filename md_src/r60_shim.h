@@ -29,13 +29,31 @@
  * write to the hardware, not code to be reinvented.
  */
 #define R60_SHIM_DONE  0xC000u       /* COMM0: 0xC0 | sequence, the 68K's DONE post */
+#include "livepad_queue.h"
 
 #ifdef R60_IDLECONSUME
 static volatile uint8_t r60_shim_idle;   /* 1 while the idle loop runs the shim: the vint count stays honest */
 #endif
+static uint16_t r60_shim_seq;
+#ifdef R60_WRAM_PLANES
+/* This copy is the only owner of the FB during a WRAM receipt. DMA takes
+ * place at the next VInt from WRAM, independently of the 32X bank. */
+typedef uint32_t r60_wram_long __attribute__((may_alias));
+static inline void r60_wram_copy(volatile uint16_t *dst, const volatile uint16_t *src, unsigned count)
+{
+    volatile r60_wram_long *d = (volatile r60_wram_long *)dst;
+    const volatile r60_wram_long *s = (const volatile r60_wram_long *)src;
+    for (; count >= 8u; count -= 8u) {
+        *d++ = *s++; *d++ = *s++; *d++ = *s++; *d++ = *s++;
+    }
+    for (; count >= 2u; count -= 2u) *d++ = *s++;
+    if (count) *(volatile uint16_t *)d = *(const volatile uint16_t *)s;
+}
+#endif
 void shim_vblank(void)
 {
-	static uint16_t r60_shim_seq;
+	/* Low byte is the DONE sequence. LIVEPAD uses the upper six payload bits for
+	 * three modulo-four press counters; no extra shipping WRAM is consumed. */
 	uint16_t skip_a = 0, skip_b = 0;
 #ifdef R60_IDLECONSUME
 	if (!r60_shim_idle)
@@ -68,22 +86,38 @@ void shim_vblank(void)
 		(void)v;                                      /* the backdrop stays black on the line */
 #endif
 	}
+    volatile uint16_t *ea = (volatile uint16_t *)0x857000uL;
+    volatile uint16_t *eb = (volatile uint16_t *)0x85E800uL;
+#ifdef R60_WRAM_PLANES
+    unsigned staged = r60_wram_ready && !r60_shim_idle;
+    if (staged) {
+        ea = r60_wram_a;
+        eb = r60_wram_b;
+    } else {
+        if (*(volatile uint16_t *)0xA15100 & 0x8000u) return;
+        if (eb[0] == 0xB6B6u && (eb[1] & R60_WRAM_PLANES_FLAG)) return;
+    }
+#else
 	if (*(volatile uint16_t*)0xA15100 & 0x8000)   /* FM up: the master owns the FB */
 		return;
+#endif
+#ifdef R60_CUT_CENSUS
+    const volatile uint16_t *a_count = (volatile uint16_t *)0xFFA076uL;
+    const volatile uint16_t *b_count = (volatile uint16_t *)0xFFA07AuL;
+    uint16_t a_before = *a_count, b_before = *b_count;
+#endif
     r60_md_consuming = 1;
 	{	/* A STALE PACKET (sw173): one published into the bank the flip then showed, never
 		 * consumed, met again when that bank is written next -- at a hold's release it
 		 * landed 560 zero cells on the eye. The window sequence rides word 2's low byte;
 		 * a marker with the last-consumed sequence is cleared and skipped. */
 		static uint8_t lastsq_a = 0xFF, lastsq_b = 0xFF;
-		volatile uint16_t *ea = (volatile uint16_t*)0x857000uL, *eb = (volatile uint16_t*)0x85E800uL;
 		if (ea[0] == 0xB6B6) { uint8_t sq = (uint8_t)ea[2], d = (uint8_t)(sq - lastsq_a); if (lastsq_a != 0xFF && (d == 0 || d > 0x80)) {
 				ea[0] = 0; skip_a = 1; (*(volatile uint16_t*)0xFFA09A)++; } else lastsq_a = sq; }
 		if (eb[0] == 0xB6B6) { uint8_t sq = (uint8_t)eb[2], d = (uint8_t)(sq - lastsq_b); if (lastsq_b != 0xFF && (d == 0 || d > 0x80)) { eb[0] = 0; skip_b = 1; (*(volatile uint16_t*)0xFFA09C)++; } else lastsq_b = sq; }
 	}
 	{	/* AN EMPTY PACKET (header bit 12, set by the master): take it without the walk. The
 		 * hold bit is still applied and the packet still consumed-marked and counted. */
-		volatile uint16_t *ea = (volatile uint16_t*)0x857000uL;
 		if (!skip_a && ea[0] == 0xB6B6 && (ea[1] & 0x1000u)) {
 			uint8_t h = (uint8_t)((ea[1] >> 13) & 1u);
 			/* Other packet paths/frontend may have changed reg1. */
@@ -95,9 +129,8 @@ void shim_vblank(void)
 	}
 	if (!skip_a)
 	{	/* the odd-parity direct hold packet sits at 0x851800; its stub at 0x857000 says so (bit 11) */
-		volatile uint16_t *ea2 = (volatile uint16_t*)0x857000uL;
-		if (ea2[0] == 0xB6B6 && (ea2[1] & 0x0800u)) { ea2[0] = 0; md_consume(R60_PKTODD_68K); }
-		else md_consume(0x857000uL);
+		if (ea[0] == 0xB6B6 && (ea[1] & 0x0800u)) { ea[0] = 0; md_consume(R60_PKTODD_68K); }
+		else md_consume((uint32_t)ea);
 	}
 	/* PLAY A's STAGING BEFORE B IS CONSUMED. Each md_consume starts its staging at
 	 * stg+8 and ends with stg[0] = its own record count; packet B's NT_WRAP branch DMAs
@@ -106,7 +139,7 @@ void shim_vblank(void)
 	 * changed by a byte on ares while 555 tile batches read as consumed. The old shim
 	 * consumed A and B in different windows with a play between. ~3 lines, in vblank. */
 	md_stage_play();
-	{	volatile uint16_t *eb = (volatile uint16_t*)0x85E800uL;
+	{
 		if (!skip_b && eb[0] == 0xB6B6 && (eb[1] & 0x1000u)
             && r60_tb_blank_resident /* a reset/menu invalidation must consume its zero command */
             ) {
@@ -119,27 +152,53 @@ void shim_vblank(void)
 		}
 	}
 	if (!skip_b)
-	md_consume(0x85E800uL);                       /* plane packet B: the name table */
+	md_consume((uint32_t)eb);                       /* plane packet B: the name table */
     r60_md_consuming = 0;
-	r60_shim_seq++;
+#ifdef R60_WRAM_PLANES
+    if (staged) {
+        r60_wram_ready = 0;
+        r60_wram_uploads++;
+    } else {
+#endif
+	r60_shim_seq = (uint16_t)((r60_shim_seq & 0xFF00u) | ((r60_shim_seq + 1u) & 0x00FFu));
+#ifdef R60_CUT_CENSUS
+    /* These counters include the empty fast paths and exclude stale discards.
+     * Sample only after A staging and B's VDP writes are complete. */
+    *mars_comm0 = (uint16_t)(R60_SHIM_DONE | (r60_shim_seq & 0xFFu) |
+        ((*a_count != a_before) ? 0x0100u : 0u) |
+        ((*b_count != b_before) ? 0x0200u : 0u));
+#else
 	*mars_comm0 = (uint16_t)(R60_SHIM_DONE | (r60_shim_seq & 0xFFu));
+#endif
+#ifdef R60_WRAM_PLANES
+    }
+#endif
 #ifdef R60_LIVEPAD
 	{	/* LIVE PADS (sw211; moved below the DONE post in sw216: at the shim's top it pushed the packet DMA out of vblank on the MiSTer and the planes came up garbage, ares unaffected). The 68K owns the MD pad ports; the game runs on the SH-2 and reads
 		 * its controller ports 0xC41003/0xC41007 and the MCU's coin mailbox. Post both pads in
 		 * the arcade's active-low byte form (md_to_arcade, the old shim's mapping) in COMM2 and
-		 * the service bits in COMM8 behind an 0xA5 tag; the port applies them each game tick.
+		 * the service bits in COMM8 behind an 0x40 tag; the port applies them each game tick.
+		 * COMM8 bits 13:8 are modulo-four press counters for P1 A/B/C. A game tick can run
+		 * less often than the pad poll during a heavy frame; counters preserve up to three
+		 * queued turbo presses where the former one-bit toggle let two presses cancel out.
 		 * Mapping: MD A punch, B kick, C jump; START = start1; Y (bit 9, or START+A) = coin; P2 START = start2. */
 		uint16_t p1 = read_joypad(0), p2 = read_joypad(1);
 		extern int frontend_input(unsigned short);
 		if (frontend_input(p1)) p1 &= (uint16_t)~0x0FF0u;
 		uint8_t svc = 0;
 		uint16_t start = p1 & 0x0880, aheld = p1 & 0x0040, xbtn = p1 & 0x0700;   /* sw220: START or MODE starts (on the MiSTer Mike's start button arrives as MODE: CREDITS 9 and no start while MODE coined); X, Y, Z coin */
+		/* Normalize C/A/B directly into arcade jump/punch/kick bits 0/1/2.
+		 * COMM2 still contains the previous active-low arcade state here. */
+		uint16_t action = (uint16_t)(((p1 & 0x0060u) >> 5) | ((p1 & 0x0010u) >> 2));
+		uint16_t pressed = action & (uint16_t)((*mars_comm2 >> 8) & 7u);
+		uint16_t queued = (uint16_t)livepad_queue_add(r60_shim_seq >> 8, pressed);
+		r60_shim_seq = (uint16_t)((r60_shim_seq & 0x00FFu) | (queued << 8));
 		if (xbtn)  svc |= 0x01;          /* sw219: coin ONLY from X/Y/Z/MODE; START never coins (on the rig every START read as a coin: CREDITS 9, no start) */
 		if (start && aheld) svc |= 0x01; /* sw265: START+A = coin, so a 3-button pad (no X/Y/Z/MODE) can credit; START alone still starts */
 		else if (start) svc |= 0x10;
 		if (p2 & 0x0880)              svc |= 0x20;
 		*mars_comm2 = (uint16_t)(((uint16_t)md_to_arcade(p1) << 8) | md_to_arcade(p2));
-		*mars_comm8 = (uint16_t)(0xA500u | svc);
+		*mars_comm8 = (uint16_t)(LIVEPAD_MAILBOX_TAG | (r60_shim_seq & 0x3F00u) | svc);
 	}
 #endif
 #ifdef R60_SOUND
@@ -159,6 +218,35 @@ void r60_idle_consume(void)
 {
 	volatile uint16_t *ea = (volatile uint16_t*)0x857000uL, *eb = (volatile uint16_t*)0x85E800uL;
 	if (*(volatile uint16_t*)0xA15100 & 0x8000) return;              /* FM up: not our span */
+#ifdef R60_WRAM_PLANES
+    if (r60_wram_ready) return;
+    if (eb[0] == 0xB6B6u && (eb[1] & R60_WRAM_PLANES_FLAG)) {
+        const volatile uint16_t *sizes = (const volatile uint16_t *)R60_WRAM_PLANES_DESC_68K;
+        unsigned na = sizes[0], nb = sizes[1];
+        if (na < 8u || na > R60_WRAM_PLANES_A_MAX || nb < 8u || nb > R60_WRAM_PLANES_PALETTE)
+            return;
+        __asm__ __volatile__("move.w #0x2700,%%sr" ::: "memory");
+        if (ea[0] == 0xB6B6u && eb[0] == 0xB6B6u && !(*(volatile uint16_t*)0xA15100 & 0x8000u)) {
+            r60_wram_copy(r60_wram_a, ea, na);
+            r60_wram_copy(r60_wram_b, eb, nb);
+            if (r60_wram_b[1] & 0x8000u)
+                r60_wram_copy(r60_wram_b + R60_WRAM_PLANES_PALETTE,
+                              eb + R60_WRAM_PLANES_PALETTE, 64u);
+            if (!(*(volatile uint16_t*)0xA15100 & 0x8000u) &&
+                ((r60_wram_a[2] ^ r60_wram_b[2]) & 0xFFu) == 0) {
+                ea[0] = eb[0] = 0;
+                r60_wram_na = na;
+                r60_wram_nb = nb;
+                r60_wram_ready = 1;
+                r60_wram_takes++;
+                r60_shim_seq = (uint16_t)((r60_shim_seq & 0xFF00u) | ((r60_shim_seq + 1u) & 0xFFu));
+                *mars_comm0 = R60_SHIM_DONE | R60_WRAM_PLANES_ACK | (r60_shim_seq & 0xFFu);
+            }
+        }
+        __asm__ __volatile__("move.w #0x2000,%%sr" ::: "memory");
+        return;
+    }
+#endif
 	if (!((ea[0] == 0xB6B6 && (ea[1] & 0x2000u)) || (eb[0] == 0xB6B6 && (eb[1] & 0x2000u)))) return;
 	__asm__ __volatile__("move.w #0x2700,%%sr" ::: "memory");
 	r60_shim_idle = 1; shim_vblank(); r60_shim_idle = 0;

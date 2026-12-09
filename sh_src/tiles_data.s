@@ -3,4 +3,18 @@
         .align  4
         .global _game_tiles
 _game_tiles:
+        .ifdef R60_TILES4
+        .incbin "tiles4.bin"    ! four bits a pixel, tools/pack_tiles4.py (over the unique tiles under R60TILEDEDUP)
+        .else
+        .ifdef R60_TILE_DEDUP
+        .incbin "tiles_unique.bin"
+        .else
         .incbin "tiles.bin"
+        .endif
+        .endif
+        .ifdef R60_TILE_DEDUP
+        .align  2
+        .global _game_tile_index
+_game_tile_index:
+        .incbin "tiles_index.bin"   ! 16384 x u16: logical tile -> stored tile, tools/gen_tiles.py
+        .endif

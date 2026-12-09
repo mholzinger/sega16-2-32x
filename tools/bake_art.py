@@ -35,7 +35,7 @@ The self-check re-reads every frame of every page through its index with s16art.
 and compares it pixel for pixel against a fresh decode: a packing bug fails the BUILD, not
 Mike's eye.
 """
-import argparse, collections, os, struct, sys
+import argparse, collections, os, re, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import s16art  # noqa: E402
 
@@ -59,7 +59,7 @@ def padded(b):
     return len(b) + (-len(b) & 3)
 
 
-def fit(ranked, frames, chunks, reserve):
+def fit(ranked, frames, chunks, reserve, first_frame_chunk=0):
     """best-first first-fit of ranked keys into chunks; chunk 0's head holds an index of
     reserve(nchosen) bytes, iterated to a fixed point (the count only shrinks). Returns the
     chosen list in ranking order and the index reservation in entries."""
@@ -71,7 +71,8 @@ def fit(ranked, frames, chunks, reserve):
         chosen = []
         for key in ranked:
             need = padded(frames[key])
-            for c, (base, size) in enumerate(chunks):
+            for c in range(first_frame_chunk, len(chunks)):
+                _, size = chunks[c]
                 if fill[c] + need <= size:
                     fill[c] += need
                     chosen.append(key)
@@ -83,11 +84,12 @@ def fit(ranked, frames, chunks, reserve):
     return chosen, nidx
 
 
-def place_all(chosen, frames, chunks, bodies, place):
+def place_all(chosen, frames, chunks, bodies, place, first_frame_chunk=0):
     """append the chosen frames to the chunk bodies first-fit in the given order"""
     for key in chosen:
         need = padded(frames[key])
-        for c, (base, size) in enumerate(chunks):
+        for c in range(first_frame_chunk, len(chunks)):
+            _, size = chunks[c]
             if len(bodies[c]) + need <= size:
                 place[key] = (c, len(bodies[c]))
                 bodies[c] += frames[key] + b'\0' * (-len(frames[key]) & 3)
@@ -146,14 +148,23 @@ def main():
     ap.add_argument('--chunks', default=None,
                     help='addr:bytes,... the cart windows the bake may use (SH-2 addresses); the index '
                          'then carries absolute addresses and --out gets a _N suffix per chunk')
+    ap.add_argument('--separate-index', action='store_true',
+                    help='put only the index in chunk 0, for input to the fixed workset bake')
     ap.add_argument('--pages', default=None,
                     help="per-level pages: the runs owning page 8, 9, ... in order, '+'-joined per page "
                          "(needs --chunks: chunk 0 is each page's tail, chunks 1.. are global)")
+    ap.add_argument('--page-chunk0', default=None,
+                    help='optional per-page addr:bytes list for chunk 0; chunks 1.. remain global')
+    ap.add_argument('--page-prefixes', default=None,
+                    help='optional comma-separated page-prefix files; derive each page chunk 0 '
+                         'from its 16-byte-aligned end to the final 64-byte build-stamp guard')
     ap.add_argument('--out', required=True)
     ap.add_argument('--hdr', default=None)
     ap.add_argument('--from-frame', type=int, default=0, help='skip the first N dumped frames of every run')
     ap.add_argument('runs', nargs='+', help='name=dir (dir holds spr.bin)')
     a = ap.parse_args()
+    if a.separate_index and (not a.chunks or a.pages or ',' not in a.chunks):
+        ap.error('--separate-index requires a static bake with at least two chunks')
     W = s16art.load_rom(a.rom)
     wordcache = {}
 
@@ -200,12 +211,15 @@ def main():
     reserve = lambda n: 16 + 8 * n       # noqa: E731
 
     if not a.pages:
-        chosen, nidx = fit(ranked, FR, chunks, reserve)
+        first_frame_chunk = int(a.separate_index)
+        chosen, nidx = fit(ranked, FR, chunks, reserve, first_frame_chunk)
+        if reserve(nidx) > chunks[0][1]:
+            ap.error('sprite index exceeds chunk 0')
         order = sorted(chosen, key=lambda k: -weight[k])
         bodies = [bytearray() for _ in chunks]
         bodies[0] += b'\0' * reserve(nidx)          # placeholder: the index goes in last
         place = {}
-        place_all(order, FR, chunks, bodies, place)
+        place_all(order, FR, chunks, bodies, place, first_frame_chunk)
         body0 = bytearray(b'AB1\0' + struct.pack('>III', len(chosen), 0, 0) + b'\0' * (8 * nidx)) + bodies[0][reserve(nidx):]
         for i, key in enumerate(sorted(chosen, key=keyword)):
             c, o = place[key]
@@ -247,6 +261,25 @@ def main():
     if len(chunks) < 2:
         raise SystemExit('--pages needs --chunks with the page tail first and at least one global window')
     pages = [p.split('+') for p in a.pages.split(',')]
+    if a.page_chunk0 and a.page_prefixes:
+        raise SystemExit('--page-chunk0 and --page-prefixes are mutually exclusive')
+    if a.page_prefixes:
+        prefixes = a.page_prefixes.split(',')
+        if len(prefixes) != len(pages):
+            raise SystemExit('--page-prefixes needs one file per --pages page')
+        page_base = chunks[0][0] & ~0x7FFFF
+        page_end = page_base + 0x80000 - 64
+        page_chunk0 = []
+        for path in prefixes:
+            start = page_base + ((os.path.getsize(path) + 15) & ~15)
+            if start > page_end:
+                raise SystemExit('page prefix %s leaves no room for baked art' % path)
+            page_chunk0.append((start, page_end - start))
+    else:
+        page_chunk0 = ([tuple(int(y, 0) for y in x.split(':')) for x in a.page_chunk0.split(',')]
+                       if a.page_chunk0 else [chunks[0]] * len(pages))
+    if len(page_chunk0) != len(pages):
+        raise SystemExit('--page-chunk0 needs one addr:bytes entry per --pages page')
     for p in pages:
         for r in p:
             if r not in per:
@@ -275,15 +308,16 @@ def main():
     cw_all = 0
     served_pages = []
     for pi, p in enumerate(pages):
+        pchunks = [page_chunk0[pi]] + chunks[1:]
         prank = [k for k in sorted(pw[pi], key=lambda k: -pw[pi][k]) if k not in gset and k in FR and pw[pi][k]]
         ng = len(gchosen)
-        pchosen, nidx = fit(prank, FR, [chunks[0]], lambda n: reserve(ng + n))
+        pchosen, nidx = fit(prank, FR, [pchunks[0]], lambda n: reserve(ng + n))
         porder = sorted(pchosen, key=lambda k: -pw[pi][k])
         pplace = dict(place)
         entries = gchosen + pchosen
-        body0 = build_index(entries, ng + nidx, pplace, chunks, porder)
+        body0 = build_index(entries, ng + nidx, pplace, pchunks, porder)
         struct.pack_into('>I', body0, 8, len(body0) + sum(len(b) for b in bodies[1:]))
-        n, bad = self_check(body0, bodies, pplace, chunks, W, hmax, 'page %d' % (FIRST_PAGE + pi))
+        n, bad = self_check(body0, bodies, pplace, pchunks, W, hmax, 'page %d' % (FIRST_PAGE + pi))
         if bad:
             print('SELF-CHECK FAILED on page %d: %d frames' % (FIRST_PAGE + pi, bad)); sys.exit(1)
         page_bodies.append(body0)
@@ -293,7 +327,7 @@ def main():
         pcov = sum(pw[pi][k] for k in pset)
         cw_all += pcov
         print('page %d (%s): %d own frames + %d global, tail %d of %d bytes, %.1f%% of its words'
-              % (FIRST_PAGE + pi, '+'.join(p), len(pchosen), ng, len(body0), chunks[0][1], 100 * pcov / max(1, pws)))
+              % (FIRST_PAGE + pi, '+'.join(p), len(pchosen), ng, len(body0), pchunks[0][1], 100 * pcov / max(1, pws)))
     print('bake: %.1f%% of the corpus plotter words served by the level pages (global windows alone %.1f%%)'
           % (100 * cw_all / max(1, tw), 100 * sum(weight[k] for k in gchosen) / max(1, tw)))
     for c, (base, size) in enumerate(chunks):
@@ -311,15 +345,55 @@ def main():
         name = '%s_0%s' % (stem, ext) if pi == 0 else '%s_p%d%s' % (stem, FIRST_PAGE + pi, ext)
         with open(name, 'wb') as f:
             f.write(body0)
+    level_pages = {}
+    for pi, page_runs in enumerate(pages):
+        for run in page_runs:
+            match = re.fullmatch(r'r([0-9]+)', run)
+            if match:
+                level = int(match.group(1))
+                if level in level_pages:
+                    raise SystemExit('level r%d appears on more than one page' % level)
+                level_pages[level] = FIRST_PAGE + pi
+    level_mapping = []
+    if level_pages:
+        levels = max(level_pages) + 1
+        if set(level_pages) != set(range(levels)):
+            raise SystemExit('level page map is not contiguous from r0')
+        level_mapping = [level_pages[level] for level in range(levels)]
     if a.hdr:
         with open(a.hdr, 'w') as f:
             f.write('/* generated by tools/bake_art.py: do not edit */\n')
             f.write('#define ARTBAKE_N %d\n#define ARTBAKE_BYTES %d\n#define ARTBAKE_WINDOWS %d\n'
                     % (len(gchosen), sum(len(b) for b in bodies[1:]) + max(len(b) for b in page_bodies), len(chunks)))
-            f.write('#define ARTBAKE_PAGES %d\n#define ARTBAKE_FIRST_PAGE %d\n' % (npages, FIRST_PAGE))
+            logical_pages = len(level_mapping) if level_mapping else npages
+            f.write('#define ARTBAKE_PAGES %d\n#define ARTBAKE_PHYSICAL_PAGES %d\n'
+                    '#define ARTBAKE_FIRST_PAGE %d\n' %
+                    (logical_pages, npages, FIRST_PAGE))
             for c, (base, size) in enumerate(chunks):
+                if c == 0:
+                    # --page-prefixes is authoritative.  Its generated files
+                    # can change size after make has parsed a previous build's
+                    # prefix, so never serialize the stale --chunks base.
+                    base, size = page_chunk0[0]
                 f.write('#define ARTBAKE_WIN%d_ADDR 0x%08XU\n#define ARTBAKE_WIN%d_BYTES %d\n'
                         % (c, base, c, max(len(b) for b in page_bodies) if c == 0 else len(bodies[c])))
+            if len(set(page_chunk0)) != 1:
+                for pi, (base, size) in enumerate(page_chunk0):
+                    f.write('#define ARTBAKE_PAGE_%d_WIN0_ADDR 0x%08XU\n'
+                            '#define ARTBAKE_PAGE_%d_WIN0_BYTES %du\n' %
+                            (FIRST_PAGE + pi, base, FIRST_PAGE + pi, size))
+            # Run names r0, r1, ... are game levels.  Usually each owns the
+            # correspondingly numbered mapper page and the runtime can use
+            # FIRST_PAGE + level.  When levels deliberately share a cache,
+            # serialize that exceptional map beside the baked indices.  This
+            # keeps storage policy out of handwritten renderer code.
+            if level_mapping:
+                if level_mapping != [FIRST_PAGE + level for level in range(len(level_mapping))]:
+                    f.write('#define ARTBAKE_LEVEL_COUNT %d\n' % len(level_mapping))
+                    for level, page in enumerate(level_mapping):
+                        f.write('#define ARTBAKE_LEVEL_PAGE_%d %du\n' % (level, page))
+                    f.write('#define ARTBAKE_LEVEL_PAGE_MAP { %s }\n' %
+                            ', '.join('%du' % page for page in level_mapping))
     print('self-check passed: every page re-read through its index matches a fresh decode')
 
 

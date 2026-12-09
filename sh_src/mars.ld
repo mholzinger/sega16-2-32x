@@ -33,7 +33,7 @@ MEMORY {
 	 * (S32X.sv:766,1067). Mike's call, 2026-10-20.
 	 * WHAT MAY GO ABOVE 0x02400000: SH-2-ONLY sections. The 68K sees cart only at
 	 * 0x000000-0x3FFFFF direct and 0x880000-0x9FFFFF through its window (IF.sv:780-781),
-	 * so .text, .tilesmd, .mdsprart, .sounddata, .sfxdata and everything the MD side
+	 * so .text, .mdsprart, .sounddata, .sfxdata and everything the MD side
 	 * reads MUST stay in the low 4 MB. .portrom, .portdata and .portcode are read only
 	 * by the SH-2, so they moved up -- which also hands the whole 0x02340000-0x02400000
 	 * run back to the art and audio lanes, which could not previously coexist. */
@@ -103,7 +103,7 @@ SECTIONS {
 	 * upper half of the mdsprart slot — SH-2 read-only const data,
 	 * fetched through the cached cart view like the sprite art. */
 	/* THE SOUND BLOB (2026-10-18, R60SOUND): cart 0x260000..0x2F8000 was the MD tile blob's
-	 * room (.tilesmd, the old 68K art path, dead under r60: NOTILESMD=1). The 68K reads it
+	 * room (the old 68K art path, removed 2026-11-18). The 68K reads it
 	 * through bank 2 of the 0x900000 window at 0x960000. */
 	ASSERT(__romimg_end <= 0x00260000,
 	       ".text+.data+.ramtext ROM image reached .sounddata at 0x260000")
@@ -123,60 +123,6 @@ SECTIONS {
 	.palscenes 0x022F8000 : AT(0x002F8000) {
 		KEEP(*(.palscenes))
 	} > rom
-	/* BAKED MD TILES (2026-09-17). tools/bake_tiles_md.py emits every
-	 * tile already converted to MD 4bpp with its round's pen map applied,
-	 * so md_emit_art becomes a 32-byte copy instead of 64 ROM reads + 64
-	 * table lookups + 32 writes. Layout: 5 rounds x 128 u16 index
-	 * (0xFFFF = set not baked), then 4KB blocks of 64 codes x FG,BG.
-	 * PLACED EXPLICITLY in the measured free gap at 0x263C00-0x2F8000
-	 * (593KB of 0xFF fill; 425KB needed). Not left to ld: the Makefile's
-	 * own note is that a silent overrun corrupts the 68K high rom and
-	 * "fails as a GAME bug a long way from its cause". */
-	/* TESTCART MOVES THE BLOB UP A PAGE, and only TESTCART (2026-09-27).
-	 * Defining TEST_CART for the SH-2 grows .text by ~12 KB, which pushes the
-	 * .ramtext ROM image from 0x267164 to 0x26A144 -- 324 bytes past this
-	 * blob. The suite's own SH-2 code is NOT the cause: .ramtext is byte for
-	 * byte the same size in both builds (0x6E60) and every TEST_CART function
-	 * is in .porttest; it is the LOAD ADDRESS that moves, because .text grew
-	 * underneath it.
-	 * So the blob and .porttest step up 0x1000 when --defsym __testcart=1 is
-	 * passed, and the SHIPPING LAYOUT IS BYTE-IDENTICAL to before. Safe here
-	 * because TILESLIM is not wired in this build -- tools/check_tilesmd_addr.py
-	 * says "md_main.c has no slim-path literal", so nothing outside this file
-	 * depends on the address. Wire TILESLIM and that stops being true. */
-	/* MOVED 0x26A000 -> 0x26C000 UNDER PORTFULL ONLY, ON 2026-10-03, to make a
-	 * FULL-ART PORT BUILD LINK -- and conditional because THE LINE MUST NOT MOVE.
-	 * Shifting a 506 KB blob by 8 KB changes the cart address of everything after it,
-	 * and this project has MEASURED 64 bytes of dead .data moving the level-1 speed
-	 * ladder 18 points (LESSONS, "speed gate resolution floor"). The accepted line
-	 * (rg2) stays byte-identical; only a PORTFULL rom sees the new address.
-	 * `.ramtext`'s ROM image had grown to 0x26AACB and overlapped this blob by 2,763
-	 * bytes once the port's driver joined .text. The gap between .ramtext's end and
-	 * .porttest at 0x2E9000 was too small for a 0x7EA00 blob by about 1.2 KB, so
-	 * .porttest moved up to 0x2F0000 as well -- it is a PROBE section, empty unless
-	 * PORTTEST=1, and 32 KB is still more than tools/gen_selftest.py asks for.
-	 * tools/check_tilesmd_addr.py enforces the agreement with md_main.c's three
-	 * literals FOR BOTH CASES; its regex had rotted into a no-op and was fixed
-	 * first, and it had also been reading only the VMA while the AT() -- the clause
-	 * that actually decides where the bytes land -- sat on the next line. */
-	.tilesmd (DEFINED(__portfull) ? (DEFINED(__testcart) ? 0x0226D000 : 0x0226C000)
-	                              : (DEFINED(__testcart) ? 0x0226B000 : 0x0226A000)) :
-	    AT(DEFINED(__portfull) ? (DEFINED(__testcart) ? 0x0026D000 : 0x0026C000)
-	                           : (DEFINED(__testcart) ? 0x0026B000 : 0x0026A000)) {
-		KEEP(*(.tilesmd))
-	} > rom
-	ASSERT(LOADADDR(.tilesmd) + SIZEOF(.tilesmd) <= 0x002F8000,
-	       ".tilesmd overran the gap into .palscenes at 0x2F8000")
-	/* 2026-09-20: the ROM image (.text+.data+.ramtext) reached 0x264050 and
-	 * silently overlapped .tilesmd at 0x264000 on a probe build. The blob
-	 * moved to 0x268000, then 0x26A000 (2026-09-25, the 68K side grew 3 KB with WRAMCODE) and this says so in words when it happens again. */
-	/* ONLY WHEN THE BLOB IS ACTUALLY LINKED. The check is address-based, so with
-	 * NOTILESMD=1 it fired against an EMPTY .tilesmd -- there is nothing at
-	 * 0x26A000 to collide with, and a probe that drops the blob should not be
-	 * refused for running into it. Measured 2026-10-01 on the PORTFULL build. */
-	ASSERT(SIZEOF(.tilesmd) == 0 ||
-	       __romimg_end <= LOADADDR(.tilesmd),
-	       ".ramtext ROM image reached .tilesmd -- move the blob (mars.ld + md_main.c, make tilesmd-addr)")
 
 	/* PORTTEST=1 ONLY, and ADDITIVE: nothing on the line moves. The SH-2
 	 * self-test (sh_src/port_selftest.c, generated) is decompiled 68K code
@@ -207,8 +153,6 @@ SECTIONS {
 	} > rom
 	ASSERT(LOADADDR(.porttest) + SIZEOF(.porttest) <= 0x002F8000,
 	       ".porttest overran the gap into .palscenes at 0x2F8000 -- lower --max in tools/gen_selftest.py")
-	ASSERT(LOADADDR(.tilesmd) + SIZEOF(.tilesmd) <= LOADADDR(.porttest),
-	       ".tilesmd now reaches .porttest -- the blob grew; move .porttest up or the blob down")
 
 	/* PORTTEST=1 ONLY, NOLOAD, and never shipped. A FULL 16 KB CONTIGUOUS MIRROR of
 	 * the 68K work RAM, so the SH-2 self-test can drop windowing altogether: one

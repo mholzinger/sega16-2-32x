@@ -1,5 +1,9 @@
 /* r60_baked_sprite.inc -- the working-set pages, the baked-art lookup and r60_bk_sprite.
  * Part of r60_main.c: included there, in this order, so the compiler sees one unit. */
+#ifdef R60_WORKSET_PHASE2
+#define R60_WS_PAGE_VALID(page) \
+    ((page) == 7u || (page) == R60_WORKSET_PHASE2_PAGE)
+#endif
 #include "r60_workingset.h"
 /* BEGIN owned snapshot lease helper */
 #ifndef PRIVATE_R60_SNAPSHOT_LEASE_H
@@ -32,6 +36,18 @@ static inline unsigned r60_ws_claim_latest(volatile uint16_t *go,
 #undef R60_WC_CODE
 #undef R60_WC_ARG
 #include "r60_workingset_data.h"
+#ifdef R60_WORKSET_PHASE2
+#include "r60_workingset_phase2_data.h"
+typedef char r60_ws_phase2_layout_guard[(
+    SPRITE_WORKSET_PHASE2_PAGE_ADDRESS == SPRITE_WORKSET_PAGE_ADDRESS &&
+    SPRITE_WORKSET_PHASE2_AB1_ADDRESS == SPRITE_WORKSET_AB1_ADDRESS &&
+    SPRITE_WORKSET_PHASE2_ZB1_ADDRESS == SPRITE_WORKSET_ZB1_ADDRESS &&
+    SPRITE_WORKSET_PHASE2_OPAQUE_RUNS_ADDRESS == SPRITE_WORKSET_OPAQUE_RUNS_ADDRESS &&
+    SPRITE_WORKSET_PHASE2_MACRO_ADDRESS == SPRITE_WORKSET_MACRO_ADDRESS &&
+    SPRITE_WORKSET_PHASE2_CODE_ADDRESS == SPRITE_WORKSET_CODE_ADDRESS &&
+    SPRITE_WORKSET_PHASE2_MACRO_TARGET_KEY == SPRITE_WORKSET_MACRO_TARGET_KEY
+    ) ? 1 : -1];
+#endif
 #include "r60_game_workingset.h"
 #define R60_SCALED_BAKE
 /* THE BAKED ART (2026-11-04, step 4 of the bake order; Mike: "tune our work to work on RISC").
@@ -48,8 +64,8 @@ static inline unsigned r60_ws_claim_latest(volatile uint16_t *go,
  * optionally admits on-screen scaled poses through a separate exact-zoom index). The FB bytes of a
  * transparent pen stay literal zero: a nonzero overwrite byte erases an earlier sprite.
  * R60BAKEARTCHECK compares exact bytes, with no bank-pen-zero equivalence. */
-#if defined(R60_MBAND) || !defined(R60_ROWFAST) || !defined(R60_PLOT5) || !defined(R60_RECTCLR) || !defined(R60_PALMAP) || !defined(R60_SLAVEWIN) || defined(R60_PRIOMASK) || defined(R60_PRIOROW) || !defined(R60_TXTPOOL15)
-#error "R60BAKEART replicates the ROWFAST + PLOT5 + RECTCLR + PALMAP + SLAVEWIN plot path over a through pen 0 (R60TXTPOOL15/HYB) and no other"
+#if defined(R60_MBAND) || !defined(R60_PLOT5) || !defined(R60_RECTCLR) || !defined(R60_PALMAP) || !defined(R60_SLAVEWIN) || defined(R60_PRIOMASK) || defined(R60_PRIOROW) || !defined(R60_TXTPOOL15)
+#error "R60BAKEART replicates the row loop + PLOT5 + RECTCLR + PALMAP + SLAVEWIN plot path over a through pen 0 (R60TXTPOOL15/HYB) and no other"
 #endif
 #include "artbake.h"
 #define R60_BK_INDEX   ((const volatile uint32_t *)(ARTBAKE_WIN0_ADDR))   /* 'AB1', n, bytes, 0, then (key, address) pairs */
@@ -181,7 +197,12 @@ static __attribute__((noinline)) void r60_bk_bench_run(void)
  * title/engine boundary are documented in WORKING-SET-LIFECYCLE.md. */
 extern char WRAM_BASE[];
 volatile uint16_t r60_page_gen;                 /* completed switches; the slave reads it uncached */
-static volatile uint16_t r60_page_cur = 8u;
+#ifdef CART_FLAT
+#define R60_BOOT_PAGE R60_WS_PAGE
+#else
+#define R60_BOOT_PAGE 8u
+#endif
+static volatile uint16_t r60_page_cur = R60_BOOT_PAGE;
 static volatile uint16_t r60_page_pending;
 #define R60_PAGE_PENDING (*(volatile uint16_t *)((uintptr_t)&r60_page_pending | 0x20000000u))
 #define R60_PAGE_CURRENT (*(volatile uint16_t *)((uintptr_t)&r60_page_cur | 0x20000000u))
@@ -199,19 +220,36 @@ typedef char r60_ws_bounds_guard[(
     SPRITE_WORKSET_ZB1_ADDRESS-SPRITE_WORKSET_PAGE_ADDRESS<=SPRITE_WORKSET_PAGE_BYTES-SPRITE_WORKSET_GUARD_BYTES &&
     SPRITE_WORKSET_ZB1_BYTES<=SPRITE_WORKSET_PAGE_BYTES-SPRITE_WORKSET_GUARD_BYTES-(SPRITE_WORKSET_ZB1_ADDRESS-SPRITE_WORKSET_PAGE_ADDRESS)
     )?1:-1];
+#ifndef CART_FLAT
 static __attribute__((noinline,section(".r60worker"))) unsigned r60_ws_game_want(void)
 {
     return r60_game_workingset((const volatile uint8_t *)((uintptr_t)WRAM_BASE | 0x20000000u));
 }
-volatile unsigned r60_page_stat[4];             /* [0] switches [1] vints withheld (ack wait) [2] vints withheld (slave or mailbox busy) [3] the page shown */
+#ifdef R60_PAGE_PACKED
+/* levels share physical pages: the baker's level -> page map (tools/bake_art.py) */
+static const uint8_t r60_level_page[ARTBAKE_LEVEL_COUNT] = ARTBAKE_LEVEL_PAGE_MAP;
+#endif
 static inline unsigned r60_page_want(void)
 {
-    if (r60_ws_game_want()) return R60_WS_PAGE;
+    unsigned phase = r60_ws_game_want();
+#ifdef R60_WORKSET_PHASE2
+    if (phase)
+        return phase == 2u ? R60_WORKSET_PHASE2_PAGE : R60_WS_PAGE;
+#else
+    if (phase) return R60_WS_PAGE;
+#endif
     unsigned lv = ((volatile unsigned char *)WRAM_BASE)[0x3142];
+#ifdef R60_PAGE_PACKED
+    return lv < ARTBAKE_LEVEL_COUNT ? r60_level_page[lv] : ARTBAKE_FIRST_PAGE;
+#else
     return 8u + (lv < (unsigned)ARTBAKE_PAGES ? lv : 0u);
+#endif
 }
+#endif
+volatile unsigned r60_page_stat[4];             /* [0] switches [1] vints withheld (ack wait) [2] vints withheld (slave or mailbox busy) [3] the page shown */
 /* Both helpers execute while RV is restored. The reserve helper MUST return
  * to RAM before COMM10 is posted; commit requires ACK0 or a later sound post. */
+#ifndef CART_FLAT
 static __attribute__((noinline,section(".r60worker"))) unsigned r60_ws_reserve_page(unsigned want)
 {
     unsigned decision = r60_ws_reserve_or_defer(&R60_PAGE_PENDING,(uint16_t)want,
@@ -221,6 +259,7 @@ static __attribute__((noinline,section(".r60worker"))) unsigned r60_ws_reserve_p
         r60_page_stat[2]++;
     return decision;
 }
+#endif
 static __attribute__((noinline,section(".r60worker"))) void r60_ws_commit_page(void)
 {
     r60_page_stat[0]++;
@@ -233,10 +272,11 @@ static __attribute__((noinline,section(".r60worker"))) void r60_ws_commit_page(v
  * lowbit holds snapshots. Audio dequeue occurs only after the RAM store. */
 static __attribute__((noinline,section(".r60worker"))) unsigned r60_ws_plan(unsigned native)
 {
-    unsigned plan,want,decision;
+    unsigned plan;
     uint8_t cmd;
     R60_COMM_IDLE_MAP=0u;
 
+#ifndef CART_FLAT
     /* Finish the in-flight mapping before planning any new mailbox work. */
     if (R60_PAGE_PENDING) {
         if (!r60_ws_mapper_acked(MARS_SYS_COMM10)) {
@@ -247,17 +287,20 @@ static __attribute__((noinline,section(".r60worker"))) unsigned r60_ws_plan(unsi
         r60_ws_commit_page();
     }
 
-    want = r60_page_want();
+    unsigned want = r60_page_want();
     r60_comm_set_want(R60_COMM,want,R60_PAGE_CURRENT,R60_DIAG[11]);
     plan = r60_comm_plan(R60_COMM,R60_PAGE_CURRENT,R60_DIAG[11]);
     if (plan & R60_COMM_MAP) {
-        decision = r60_ws_reserve_page(want);
+        unsigned decision = r60_ws_reserve_page(want);
         if (decision == R60_WS_POST) return ((0x5be0u|want)<<16)|1u;
         R60_COMM_IDLE_MAP=1u;
         /* A busy mailbox retains map intent and drains the slave; no new
          * audio refill until priority expires or the map is committed. */
         return 1u;
     }
+#else
+    plan = r60_comm_plan(R60_COMM,R60_BOOT_PAGE,R60_DIAG[11]);
+#endif
     if(native && (plan&R60_COMM_AUDIO) && MARS_SYS_COMM10==0u &&
         r60_comm_can_audio(R60_COMM,R60_DIAG[11]) && r60_comm_peek(R60_COMM,&cmd))
         return ((0x5a00u|cmd)<<16)|((plan&R60_COMM_HOLD)!=0u);

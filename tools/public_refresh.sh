@@ -11,9 +11,10 @@
 #   tests/demo-b/picbase/  captured frames of the game's art
 #   discover/cram/arcade/  the arcade's palette RAM
 #   rom/night/             built roms: the game's program and art
+#   tools/attic/           retired one-off scripts: private history, not part of the kit
 set -e
 cd "$(dirname "$0")/.."
-EXCLUDE="tests/demo-b/arcade tests/demo-b/arcade_jp tests/gameplay/arcade tests/demo-b/picbase discover/cram/arcade rom/night"
+EXCLUDE="tests/demo-b/arcade tests/demo-b/arcade_jp tests/gameplay/arcade tests/demo-b/picbase discover/cram/arcade rom/night tools/attic"
 export GIT_INDEX_FILE=$(mktemp)
 git read-tree HEAD
 for p in $EXCLUDE; do git rm -r -q --cached "$p" >/dev/null 2>&1 || true; done

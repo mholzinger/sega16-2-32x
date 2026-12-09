@@ -28,19 +28,22 @@ constants they were baked from, which this tool does not do.
 import os, re, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRCDIRS = ("sh_src", "md_src")
+SRCDIRS = ("sh_src", "md_src", "games", "tools", "kit", "tests")
+SRCEXT = (".c", ".h", ".s", ".S", ".inc", ".ld", ".py", ".sh")
 
 
 def sources():
+    """Every file a define can reach: the engine, the 68K side, the per-title code under
+    games/ (the hand files test PORT_* defines), and the tools that read the flag stamp.
+    Recursive: sh_src/r60 and games/<title>/hand were missed by the flat listing, which
+    reported 52 dead flags when 31 defines were unread (2026-11-17)."""
     out = {}
     for d in SRCDIRS:
-        p = os.path.join(ROOT, d)
-        if not os.path.isdir(p):
-            continue
-        for fn in os.listdir(p):
-            if fn.endswith((".c", ".h", ".s")):
-                out[os.path.join(d, fn)] = open(
-                    os.path.join(p, fn), errors="replace").read()
+        for dp, _, fns in os.walk(os.path.join(ROOT, d)):
+            for fn in fns:
+                if fn.endswith(SRCEXT) and fn != "flag_audit.py":
+                    full = os.path.join(dp, fn)
+                    out[os.path.relpath(full, ROOT)] = open(full, errors="replace").read()
     return out
 
 
@@ -110,6 +113,8 @@ def main():
         for m in re.finditer(r'^\s*static\s+(?:volatile\s+)?\w+\s+(\w+)\s*\[',
                              text, re.M):
             name = m.group(1)
+            decl = text[m.end()-1:text.find(';', m.end())]
+            dims = len(re.findall(r'\[[^\]]*\]', decl.split('=')[0]))
             # A macro alias hides the write: `#define RG_ACC(b) (rg_acc[b])`
             # is written as `RG_ACC(0)[i] |= d[i]`, which never mentions
             # rg_acc. If the name appears in ANY #define body, something
@@ -128,17 +133,24 @@ def main():
                     if text[occ.start()-1:occ.start()] not in ".>":
                         escapes += 1
                     continue
-                depth = 0
+                depth = subs = 0
                 while i < len(text):
                     if text[i] == "[":
                         depth += 1
                     elif text[i] == "]":
                         depth -= 1
-                        if depth == 0 and (i + 1 >= len(text) or text[i+1] != "["):
-                            break
+                        if depth == 0:
+                            subs += 1
+                            if i + 1 >= len(text) or text[i+1] != "[":
+                                break
                     i += 1
+                if subs < dims:
+                    # `row = arr[h]` of a 2-D array: a pointer to the row, written through it
+                    escapes += 1
+                    continue
                 j = i + 1
-                while j < len(text) and text[j] in " \t":
+                # `UC(arr[i]) = 0`: an access macro closes before the assignment
+                while j < len(text) and text[j] in " \t)":
                     j += 1
                 nxt = text[j:j+2]
                 if (nxt[:1] == "=" and nxt[1:2] != "=") or \

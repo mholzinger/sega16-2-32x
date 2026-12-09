@@ -361,10 +361,12 @@ TE_SPAN = 4
 TE_LATCH = 0x301C                  # 0xFFF01C, the frame latch the wait clears
 
 
-def tick_end(rom, frame, tick, workdir):
+def tick_end(rom, frame, tick, workdir, gframe=None):
     """Work RAM at the END of game tick `tick` (the clr.b 0xFFF01C that closes it), searched
     in [frame - TE_SPAN, frame + TE_SPAN). None when the window holds no such write (a
-    blank hold yields without clearing the latch)."""
+    blank hold yields without clearing the latch). `gframe` also requires the game's own
+    frame number at that write: a frozen tick closes once per game frame, and the caller
+    wants one of them."""
     import csv
     f0, f1 = max(frame - TE_SPAN, 1), frame + TE_SPAN
     log = os.path.join(workdir, 'te_%s_%d_%d.csv' % (rom_tag(rom), f0, f1))
@@ -385,7 +387,8 @@ def tick_end(rom, frame, tick, workdir):
                 w[a] = d >> 8
             if m & 1:
                 w[a + 1] = d & 0xFF
-            if a == TE_LATCH and (m & 2) and (d >> 8) == 0 and tick_of(w) == tick:
+            if a == TE_LATCH and (m & 2) and (d >> 8) == 0 and tick_of(w) == tick \
+                    and (gframe is None or game_frame(w) == gframe):
                 return bytes(w)
     return None
 
@@ -506,15 +509,9 @@ def port_anchor(rom, scene, tick, handler, workdir, guess):
     return None
 
 
-# THE FRAMEBUFFER'S TILEMAP STAGING AGAINST SDRAM TRUTH. The record compare cannot see the
-# picture: the port can be byte-exact in work RAM while the renderer hands the VDP a stale
-# page. restore_pages replays TILEMAP_U (0x26019000, 13 pages of 4 KB) into the bank the FB
-# window maps (0x04012000), so staging == truth is the renderer's own invariant, and it is
-# what the 2026-10-06 narrowing of ff_bm had to preserve. Pages 0-11 must match exactly;
-# page 12 is the blank page, which restore_pages covers only in part (PG_LO/PG_HI) and
-# which stood at ~750 differing words before and after that change -- reported, not gated.
 # THE COMPOSED PICTURE, AGAINST A BASELINE. Everything else the gate reads is state: the
-# records are work RAM and the staging is the tilemap. Neither sees whether the renderer
+# records are work RAM. (A tilemap-staging compare stood here until restore_pages left with
+# the old renderer, 6c9158d7.) That does not see whether the renderer
 # actually DREW the same frame, and the two changes that needed that most -- the sbuf margin
 # rebase and the hash slice -- both passed the records AND the staging while moving 3,237 to
 # 8,707 of the screen's 72,192 bytes. So the screen band goes in the gate too, compared with
@@ -643,36 +640,6 @@ def pic_check(rom, scene, target, nth, frame, landed, gframe, latch, workdir):
     return sum(1 for a, b in zip(cur[:PIC_CMP], base[:PIC_CMP]) if a != b), ctln, ''
 
 
-FB_STAGE = 0x12000      # 32X DRAM offset of the staging the FB window maps
-FB_TRUTH = 0x19000      # SDRAM offset of TILEMAP_U, the port's own truth
-FB_PAGES, FB_PGSZ = 13, 0x1000
-
-
-def fb_staging(rom, frame, workdir):
-    """(pages 0-11 differing from truth, page-12 words differing) at this port frame."""
-    tag = rom_tag(rom)
-    f1 = os.path.join(workdir, 'fbs_%s_%d.bin' % (tag, frame))
-    f2 = os.path.join(workdir, 'fbt_%s_%d.bin' % (tag, frame))
-    n = FB_PAGES * FB_PGSZ
-    if not (os.path.exists(f1) and os.path.exists(f2)):
-        subprocess.run([ARES, rom, '--frames', str(frame),
-                        '--dump', 'dram:0x%x:0x%x:%s' % (FB_STAGE, n, f1),
-                        '--dump', 'sdram:0x%x:0x%x:%s' % (FB_TRUTH, n, f2)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    if not (os.path.exists(f1) and os.path.exists(f2)):
-        return None, None
-    a, b = open(f1, 'rb').read(), open(f2, 'rb').read()
-    bad, p12 = [], 0
-    for pg in range(FB_PAGES):
-        o = pg * FB_PGSZ
-        d = sum(1 for i in range(FB_PGSZ) if a[o + i] != b[o + i])
-        if pg == 12:
-            p12 = d // 2
-        elif d:
-            bad.append((pg, d // 2))
-    return bad, p12
-
-
 # How far, in game frames, a frozen-tick target may move to a neighbouring arcade dump when
 # the port shows no complete copy of its own game frame (check_one). The H dumps at 1300+
 # are 8 game frames apart, so 16 reaches the next one on either side and no further.
@@ -693,7 +660,7 @@ def _port_at_game_frame(rom, workdir, tick, centre, want, latch):
 def check_one(rom, scene, target, arcade, workdir, guess, nth=0, arcframes=None):
     frame, t, p = find_port_frame(rom, scene, target, arcade, workdir, guess)
     if frame is None:
-        return (scene, target, nth), None, None, None, None, None, None, None
+        return (scene, target, nth), None, None, None, None, None, None
     pic_t, pic_p = t, p                  # the picture baseline is keyed on the frame-end dump
     if not nth and (scene, target) in arcade and latch_of(arcade[(scene, target)][1]) == 0:
         te = tick_end(rom, frame, target, workdir)   # the arcade's phase: tick done, 68K parked
@@ -705,7 +672,7 @@ def check_one(rom, scene, target, arcade, workdir, guess, nth=0, arcframes=None)
         an = scene_anchor(arcframes, scene, t)
         pf = port_anchor(rom, scene, t, ANCHOR[scene].to_bytes(4, 'big'), workdir, frame) if an else None
         if not (nth < len(fs) and an and pf is not None):
-            return (scene, target, nth), None, None, None, None, None, None, None
+            return (scene, target, nth), None, None, None, None, None, None
         arcfr, name, a = fs[nth]
         # ALIGN ON GAME FRAMES, not wall frames. an[0] is the arcade's anchor frame and pf
         # the port's; the offset that matters is the one in the game's own clock.
@@ -714,10 +681,28 @@ def check_one(rom, scene, target, arcade, workdir, guess, nth=0, arcframes=None)
         # two reference points and put the later target out of reach entirely.
         _ab = next((b for (fr, _n, b) in fs if fr == an[0]), None)
         if _ab is None:
-            return (scene, target, nth), None, None, None, None, None, None, None
+            return (scene, target, nth), None, None, None, None, None, None
         gf0 = game_frame(dump_port(rom, pf, workdir)) - game_frame(_ab)
         frame = _port_at_game_frame(rom, workdir, t, pf + (arcfr - an[0]),
                                     game_frame(a) + gf0, latch_of(a))
+        p = None
+        if frame is None:
+            # THE SAME GAME FRAME, AT ITS OWN END. No frame-end dump carries the arcade's
+            # latch when the port's clear lands just past the frame boundary: measured
+            # 2026-11-17 on 1c06ef42, all 61 port frames 1277-1337 read latch 1 while every
+            # arcade H dump in that stretch reads 0, so H 02ba#13 was NOT REACHED on every
+            # run. The port does complete the game frame; rebuild its work RAM at the clr.b
+            # 0xFFF01C that closes it, which is the arcade's phase and the instrument the
+            # ticking targets already use (tick_end).
+            want = game_frame(a) + gf0
+            centre = pf + (arcfr - an[0])
+            for f in range(centre - 16, centre + 17):
+                if game_frame(dump_port(rom, f, workdir)) == want:
+                    p = tick_end(rom, f, t, workdir, want)
+                    if p is not None:
+                        frame = f
+                        _GNOTE[(scene, target, nth)] = '  (port image rebuilt at the end of game frame %d)' % want
+                        break
         if frame is None:
             # THE NEAREST COMPLETE GAME FRAME THE PORT SHOWS. A frozen tick has no tick to
             # step to, so this is the frozen-scene form of find_port_frame's adjacent-tick
@@ -750,8 +735,9 @@ def check_one(rom, scene, target, arcade, workdir, guess, nth=0, arcframes=None)
                     arcfr, name, a = fk, nk, bk
                     break
         if frame is None:
-            return (scene, target, nth), None, None, None, None, None, None, None
-        p = dump_port(rom, frame, workdir)
+            return (scene, target, nth), None, None, None, None, None, None
+        if p is None:
+            p = dump_port(rom, frame, workdir)
     # DEMO_PAIRS=<dir>: keep the port image this row compared. tick_end() builds it in memory
     # from a write-watch replay, so it exists nowhere else, and tools/decomp_queue.py read the
     # frame-end dump instead and scored ~100 bytes on rows this gate reads clean (2026-10-25).
@@ -785,30 +771,7 @@ def check_one(rom, scene, target, arcade, workdir, guess, nth=0, arcframes=None)
             diffs.append(('e%d' % a[o + 8], m))
     pic = (pic_check(rom, scene, target, nth, frame, pic_t, game_frame(pic_p), latch_of(pic_p), workdir)
            if pic_wanted(scene, target, nth) else None)
-    fb = fb_staging(rom, frame, workdir)
-    if fb[0]:
-        # A SCENE'S INSTALL FRAME IS STALE BY CONSTRUCTION: the game rewrites the whole
-        # tilemap and the next flip is what replays it, so truth leads staging for a frame
-        # or two. MEASURED 2026-10-06 at the high-score install -- 12 pages, worst 1791
-        # words -- IDENTICALLY with the old all-13-pages restore and the new dirty-set one,
-        # with the frames on either side clean in both. So the invariant is CONVERGENCE,
-        # not instantaneous equality: stale here and still stale two flips later is a bug,
-        # stale here alone is the cut.
-        # ONE FLIP INTERVAL, WITH MARGIN. The transient runs until the next flip replays
-        # the pages: measured 6 frames at the high-score install (1240-1245 stale, 1246
-        # clean), so a +3 probe lands inside it and proves nothing. +8 and +16, and the
-        # far one has to be clean.
-        # AND THE WINDOW HAS TO BE GENEROUS, because the install frame MOVES WITH THE CLOCK
-        # and the transient's length moves with it: measured 2026-10-07, two builds of the
-        # same source anchored H at port frames 1222 and 1211 (calibrated clock x1.020 vs
-        # x1.013), and the earlier one had not converged by +16 -- reported as a regression
-        # that did not exist. The invariant is that it CONVERGES, so probe out to +64 and
-        # pass on the first clean one.
-        later = [(d, fb_staging(rom, frame + d, workdir)[0]) for d in (8, 16, 32, 64)]
-        if any(x == [] for _, x in later):
-            span = 'clean by +%d' % next(d for d, x in later if x == [])
-            fb = ([], fb[1], 'install frame, %s' % span)
-    return (scene, target, nth), t, frame, name, (a, p, la, lp), diffs, fb, pic
+    return (scene, target, nth), t, frame, name, (a, p, la, lp), diffs, pic
 
 
 def main():
@@ -858,7 +821,7 @@ def main():
     print('rom: %s (snapshot of the build measured in this run)' % _tag)
     print('port clock: x%.3f of the arcade axis' % calibrate(rom, workdir))
     print('records: the port at each tick\'s END (frame-end dump + replayed SH-2 writes, cut '
-          'at clr.b 0xFFF01C), the arcade\'s phase; H targets stay on frame-end dumps')
+          'at clr.b 0xFFF01C), the arcade\'s phase; H targets use a frame-end dump, or the same replay when none carries the arcade\'s latch')
     print('picture: %s' % ('all 20 targets' if PIC_ALL else
           'one per scene (%s); PICTURE=all for every target'
           % ' '.join('%s %04x' % (k, v[1]) for k, v in sorted(PIC_ONE.items()))))
@@ -875,10 +838,8 @@ def main():
                                                    st[2] if len(st) > 2 else 0, arcframes), TARGETS))
     bad = 0
     print('%-7s %-8s %-10s %-12s %-16s %-5s %-6s %s' % ('target', 'at tick', 'port frame', 'arcade dump', 'hero x arc/port', 'live', 'bytes', 'live records differing (slot:bytes)'))
-    fbbad = 0
-    fbp12 = []
     picbad = 0
-    for (scene, target, nth), t, frame, name, pack, diffs, fb, pic in results:
+    for (scene, target, nth), t, frame, name, pack, diffs, pic in results:
         if frame is None:
             print('%s %04x%-2s %-8s %-10s %-12s %-16s %-5s %-6s %s' % (scene, target, ('#%d' % nth) if nth else '', '-', '-', '-', '-', '-', '-', 'NOT REACHED: no port frame at this tick or its neighbours'))
             bad += 1
@@ -903,26 +864,13 @@ def main():
             picbad += 1
         elif pic and pic[2]:
             print('        picture: %s' % pic[2])
-        if fb is not None and len(fb) > 2:
-            print('        fb staging transient: %s' % fb[2])
-        if fb is not None and fb[0] is not None:
-            if fb[0]:
-                print('        FB STAGING STALE vs truth: %s   (page:words)'
-                      % ' '.join('%d:%d' % x for x in fb[0]))
-                fbbad += 1
-            fbp12.append(fb[1])
-    if fbp12:
-        print('fb staging: pages 0-11 match SDRAM truth at %d of %d ticks; page 12 (blank) '
-              '%d-%d words' % (len(fbp12) - fbbad, len(fbp12), min(fbp12), max(fbp12)))
     if picbad:
         print('picture: %d of %d ticks differ from the baseline beyond their control'
               % (picbad, len(TARGETS)))
-    if bad or fbbad or picbad:
-        print('check-demo: %d of %d ticks differ%s' % (bad, len(TARGETS),
-              ', %d with stale FB staging' % fbbad if fbbad else ''))
+    if bad or picbad:
+        print('check-demo: %d of %d ticks differ' % (bad, len(TARGETS)))
         sys.exit(1)
-    print('check-demo: every live record matches the arcade at all %d ticks, and the FB\'s '
-          'tilemap staging matches truth' % len(TARGETS))
+    print('check-demo: every live record matches the arcade at all %d ticks' % len(TARGETS))
 
 
 if __name__ == '__main__':

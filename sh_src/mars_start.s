@@ -48,9 +48,9 @@
 		.ascii	"J6              "
 		.long	0x000000
 .ifdef CART_SSF_HDR
-		.long	0x4FFFFF	/* ROM end: the 4 MB base plus the paged 1 MB (.pages, mars4s.ld) */
+		.long	0x4FFFFF	/* placeholder; tools/rom_header.py writes the final padded file end */
 .else
-		.long	0x3FFFFF
+		.long	0x3FFFFF	/* placeholder; tools/rom_header.py writes the final padded file end */
 .endif
 		.long	0xFF0000
 		.long	0xFFFFFF
@@ -577,20 +577,10 @@ scont:
 		mov     #0x11,r1    /* purge + enable */
 .endif
 		mov.b   r1,@r0
-! SLAVE SDRAM WARM-UP (2026-09-08, MiSTer FPGA — LOOP27 entry 10).
-! DEFAULT ON since 2026-09-08 (LOOP27 69). A 2x2 on the MiSTer settled it:
-! neither = black, cache-off alone = black, WARM-UP ALONE = BOOTS, both =
-! boots. This stub is the whole fix. On ares the ship line's counters are
-! identical with and without it, so it is free there. NOSLVWARM=1 removes
-! it. (The note that used to sit here said it did not fix the hang.) On
-! real hardware the slave hangs on the first fetch after jmp _s_main
-! (a master-written SDRAM region): the shstage bisection reached stage 3
-! but never stage 4 (s_main body). A register-only spin did NOT fix it;
-! an SDRAM loop the slave WROTE ITSELF and ran (repeated SDRAM fetch +
-! data access) DID. Copy the heartbeat loop to 0x0603FA00 (slave sentinel
-! floor, free at boot) and run it until the shim posts B007 on COMM14 —
-! it also ticks COMM6 so the 68K sees the slave is alive — then jump to
-! _s_main, whose own B007 wait passes at once. ares never needed this.
+! On MiSTer the slave can stall on its first fetch from master-written
+! SDRAM. Have the slave copy and run this loop at 0x0603FA00 before _s_main.
+! COMM6 is the heartbeat. COMM14 leaves the loop on either the 68000 ready
+! post (B007) or its VInt acknowledgment (B008). See LOOP27, entry 10.
 .ifdef MISTER_BOOT
 		mov.l   _slvprime_dst,r1
 		mov.l   _slvprime_src,r2
@@ -656,6 +646,9 @@ _sstage_b007:
 _slvstub_begin:
 	1:	mov.w   @r6,r0      /* COMM14 */
 		extu.w  r0,r0
+		cmp/eq  r7,r0
+		bt      2f
+		add     #-1,r0     /* B008 - 1 matches the ready post in r7 */
 		cmp/eq  r7,r0
 		bt      2f
 		mov.w   @r4,r0      /* COMM6++ */

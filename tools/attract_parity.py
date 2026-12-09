@@ -14,8 +14,11 @@ where our mailbox drops to 0x80 after frame 150 and call the difference
 OFFSET. Everything else is compared at arcade frame + OFFSET.
 
 Per anchor scene (arcade first-whole frame S): mean |luma diff| between
-ours at S+OFFSET+k and the arcade at S+k for k in a small ladder, so the
-column where the diff collapses is our lag in frames. 0-3 = parity.
+ours at S+OFFSET+k and the arcade at S+k for k in a small ladder.  Both
+machines advance by k, so this is a picture-residual timeline, NOT a lag
+sweep.  A column can improve when a transition finishes or a blink phase
+lines up; its k must not be reported as the port's lag.  Use
+tests/demo-b/check_demo.py for scene timing keyed to the game's own tick.
 
     python3 tools/attract_parity.py rom/s16.32x [--arc DIR] [--out DIR]
 """
@@ -125,7 +128,7 @@ def main():
             except FileNotFoundError:
                 row.append("   -")
         print("%-13s %5d | " % (label, s) + " ".join(row))
-    print("(mean |luma| diff, 0 = identical; the column where it collapses is our lag)")
+    print("(mean |luma| diff, 0 = identical; k advances BOTH timelines and is not a lag measurement)")
 
 if __name__ == "__main__":
     main()

@@ -7,6 +7,7 @@ are extracted separately. No CPU/DMA concurrency or electrical proof is made.
 """
 from pathlib import Path
 import re, shlex, subprocess, tempfile
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).parent)); from srctext import expanded
 ROOT=Path(__file__).resolve().parents[2]
 def body(text,needle):
  start=text.index(needle);at=text.index('{',start)
@@ -21,7 +22,7 @@ def host(text):
  text=re.sub(r'\(volatile uint16_t\*\)(0x[0-9A-Fa-f]+(?:uL|u)?)',r'mem16(\1)',text)
  text=text.replace('((uint32_t)r60_palette_hold)','((uint32_t)(uintptr_t)r60_palette_hold)').replace('((uint32_t)(sc + 688))','((uint32_t)(uintptr_t)(sc + 688))')
  return text
-md=(ROOT/'md_src/md_main.c').read_text();shim=(ROOT/'md_src/r60_shim.h').read_text();fe=(ROOT/'md_src/frontend.c').read_text()
+md=expanded(ROOT/'md_src/md_main.c');shim=(ROOT/'md_src/r60_shim.h').read_text();fe=(ROOT/'md_src/frontend.c').read_text()
 old_dir=ROOT/'build/codex-working-set/wsplay06/source'
 # Baseline is optional for portable checkout use; the committed source-fragment
 # assertions still exercise the historical absent-call counterexample below.
@@ -32,7 +33,7 @@ active=body(shim,'void shim_vblank(');old_active=body(old_shim,'void shim_vblank
 assert 'r60_palette_drain();' not in old_active
 assert active.index('r60_palette_drain();')<active.index('md_stage_play();')<active.index('if (*(volatile uint16_t*)0xA15100 & 0x8000)')
 assert fe.index('frontend_menu_screen();')<fe.index('r60_palette_reset();')<fe.index('while (FE_COMM != 0)')
-assert fe.index('r60_palette_reset();')<fe.index('#ifdef R60_TILEBATCH',fe.index('frontend_menu_screen();'))
+assert fe.index('r60_palette_reset();')<fe.index('r60_tile_vram_reset(); }',fe.index('frontend_menu_screen();'))   # the tile reset is unconditional now (R60_TILEBATCH resolved)
 if (old_dir/'md_main.c').exists():
  old_md=(old_dir/'md_main.c').read_text();legacy=body(old_md[old_md.index('if (r60_palette_pending)',old_md.index('#define shim_vblank shim_vblank_legacy')):],'if (r60_palette_pending)')
  assert clean(helper[helper.index('{')+1:-1])==clean(legacy),'Moved DMA sequence/gate must remain exact'
@@ -47,6 +48,7 @@ source=r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+'''+(ROOT/'md_src/livepad_queue.h').read_text()+r'''
 #define C(x) do{if(!(x)){fprintf(stderr,"palette line %d\n",__LINE__);abort();}}while(0)
 static uint16_t fb[0x10000],sys[0x100],wram[0x8000],vdp[8],comm[16];
 static volatile uint16_t r60_palette_hold[64],r60_palette_pending;

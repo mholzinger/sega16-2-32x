@@ -10,7 +10,12 @@
 #define CX_SETN(bk, li, v) (r60_rowspan_n[bk] = (uint16_t)(v))
 /* zero groups [g0, g1) of canvas row y: the line's ROWFILL rule (short -> CPU stores after the fill in
  * flight, sw154; else the fill engine, split at 256-word boundaries) */
-static CXCODE void r60_clr_emit(unsigned y, unsigned g0, unsigned g1)
+#if defined(R60_WRAM_PLANES) && !defined(LAUNCHER)
+static __attribute__((noinline, section(".ramtext2")))
+#else
+static CXCODE
+#endif
+void r60_clr_emit(unsigned y, unsigned g0, unsigned g1)
 {
     unsigned a = 0x100u + y * 160u + (g0 << 1), left = (g1 - g0) << 1;
     CLRP(2, 1); CLRP(3, g1 - g0);
@@ -90,7 +95,14 @@ static __attribute__((noinline)) void cx_inner(uint32_t sp)
 }
 #define R60_CLR_RUN(y_, a_, b_) r60_clr_emit((y_), (a_), (b_))
 /* the runs, rows ylo..yhi: [lo, hi) of the row's spans cut around its kept extent; zeroes CX_ROW */
-static CXCODE void r60_clr_rows(unsigned ylo, unsigned yhi)
+/* The delayed-flip probe needs room in the primary boot copy. Keep the
+ * row clear in SDRAM, in the secondary code region for that build. */
+#ifdef R60_CUT_FLIP
+static __attribute__((noinline, section(".ramtext2")))
+#else
+static CXCODE
+#endif
+void r60_clr_rows(unsigned ylo, unsigned yhi)
 {
     unsigned y, k;
     for (y = ylo & ~31u, k = 1u; y <= yhi; y++, k = (k << 1) | (k >> 31)) {

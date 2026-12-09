@@ -117,6 +117,131 @@ __asm__(
 ".previous\n"
 );
 
+/* Trusted N4P packet-store leaf.  A packed u16 ABCD becomes framebuffer
+ * bytes 0A 0B 0C 0D in two spread stages:
+ *
+ *   x = (x | x << 8) & 0x00ff00ff
+ *   x = (x | x << 4) & 0x0f0f0f0f
+ *
+ * The planner has already checked packet bounds and placement.  Reading one
+ * aligned halfword instead of four bytes is the entire point of the format.
+ * Keep the public checked C renderer in r60_sprite_macro.h as the host oracle.
+ * ABI is the same as the raw leaf above. */
+__asm__(
+".section .r60wscomp.text,\"ax\"\n"
+".align 2\n"
+".global _r60_mc_code_draw_packet_any_ready\n"
+".type _r60_mc_code_draw_packet_any_ready,@function\n"
+"_r60_mc_code_draw_packet_any_ready:\n"
+" mov.b @(14,r4),r0\n"
+" tst r0,r0\n"
+" bt .Lmc_any_raw\n"
+" bra _r60_mc_code_draw_packet_packed_ready\n"
+" nop\n"
+".Lmc_any_raw:\n"
+" bra _r60_mc_code_draw_packet_ready\n"
+" nop\n"
+".size _r60_mc_code_draw_packet_any_ready,.-_r60_mc_code_draw_packet_any_ready\n"
+"\n"
+".align 2\n"
+".global _r60_mc_code_draw_packet_packed_ready\n"
+".type _r60_mc_code_draw_packet_packed_ready,@function\n"
+"_r60_mc_code_draw_packet_packed_ready:\n"
+" mov.l r8,@-r15\n"
+" mov.l r9,@-r15\n"
+" mov.l r10,@-r15\n"
+" mov.l r11,@-r15\n"
+" mov.l r12,@-r15\n"
+" mov.l r13,@-r15\n"
+" mov.l r14,@-r15\n"
+" mov.l @(16,r4),r8\n"       /* packet */
+" mov.w @r4,r9\n"            /* x */
+" mov.w @(4,r4),r0\n"        /* draw_x */
+" add r0,r9\n"
+" add r5,r9\n"
+" shlr2 r9\n"                /* x / 4 */
+" mov.w @(2,r4),r0\n"        /* y */
+" mov r0,r2\n"
+" mov.w @(6,r4),r0\n"        /* draw_y */
+" add r2,r0\n"
+" mov #80,r1\n"
+" mul.l r1,r0\n"
+" sts macl,r0\n"
+" add r9,r0\n"
+" shll2 r0\n"
+" add r7,r0\n"
+" mov r0,r9\n"               /* first row destination */
+" mov r6,r3\n"
+" shlr2 r3\n"
+" shlr2 r3\n"                /* numeric palette bank */
+" mov.w @(8,r8),r0\n"
+" extu.w r0,r11\n"            /* rows */
+" add #12,r8\n"
+" mov.l .Lmc_n4_spread8,r12\n"
+" mov.l .Lmc_n4_spread4,r13\n"
+" mov.l .Lmc_n4_opaque_mask,r14\n"
+" mov.l .Lmc_n4_opaque_bias,r6\n"
+" mov.l .Lmc_n4_row_bytes,r5\n"
+" mov #0,r10\n"              /* stores */
+".Lmc_n4_row:\n"
+" mov.b @r8,r0\n"
+" extu.b r0,r2\n"            /* first group */
+" mov.b @(1,r8),r0\n"
+" extu.b r0,r1\n"            /* groups */
+" add #2,r8\n"
+" shll2 r2\n"
+" add r9,r2\n"
+" tst r1,r1\n"
+" bt .Lmc_n4_row_next\n"
+".Lmc_n4_group:\n"
+" mov.w @r8+,r4\n"
+" extu.w r4,r4\n"
+" tst r4,r4\n"
+" bt .Lmc_n4_skip_store\n"
+" mov r4,r7\n"
+" shll8 r7\n"
+" or r7,r4\n"
+" and r12,r4\n"
+" mov r4,r7\n"
+" shll2 r7\n"
+" shll2 r7\n"
+" or r7,r4\n"
+" and r13,r4\n"              /* four logical pen bytes */
+" mov r4,r7\n"
+" add r6,r7\n"
+" and r14,r7\n"
+" mul.l r3,r7\n"
+" sts macl,r7\n"
+" or r7,r4\n"
+" mov.l r4,@r2\n"
+" add #1,r10\n"
+".Lmc_n4_skip_store:\n"
+" add #4,r2\n"
+" dt r1\n"
+" bf .Lmc_n4_group\n"
+".Lmc_n4_row_next:\n"
+" add r5,r9\n"
+" dt r11\n"
+" bf .Lmc_n4_row\n"
+" mov r10,r0\n"
+" mov.l @r15+,r14\n"
+" mov.l @r15+,r13\n"
+" mov.l @r15+,r12\n"
+" mov.l @r15+,r11\n"
+" mov.l @r15+,r10\n"
+" mov.l @r15+,r9\n"
+" rts\n"
+" mov.l @r15+,r8\n"
+".align 2\n"
+".Lmc_n4_spread8: .long 0x00ff00ff\n"
+".Lmc_n4_spread4: .long 0x0f0f0f0f\n"
+".Lmc_n4_opaque_mask: .long 0x10101010\n"
+".Lmc_n4_opaque_bias: .long 0x0f0f0f0f\n"
+".Lmc_n4_row_bytes: .long 320\n"
+".size _r60_mc_code_draw_packet_packed_ready,.-_r60_mc_code_draw_packet_packed_ready\n"
+".previous\n"
+);
+
 R60_MC_CODE int r60_mc_code_admit(
     const r60_mc_view *view, const volatile uint16_t *records,
     unsigned count, unsigned stride_words, r60_mc_pattern *pattern)
@@ -154,4 +279,5 @@ R60_MC_CODE int r60_mc_code_packet_placement_ready(
     return r60_mc_packet_placement_ready(record, canvas_left, canvas_width,
                                          screen_height);
 }
+
 #undef R60_MC_CODE

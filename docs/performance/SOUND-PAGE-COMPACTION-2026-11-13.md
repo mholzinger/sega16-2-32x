@@ -407,6 +407,32 @@ Candidate: `build/port/rom/sndcompact01.32x`.
   events and a clean end marker.
 
 The physical audio/gameplay pass remains the promotion gate.
+
+## Hardware retraction: transformation prehold
+
+The `macrolive-transformfix03` presentation result did not survive its MiSTer
+gate.  On 2026-11-13, `visualfix01`, the page-map rollback, macro-live disabled,
+and a full-sound rebuild all produced the same severe hardware-only corruption:
+missing backgrounds, repeated sprite/tile blocks, palette-pattern fill, and a
+broken beast transition.  The frozen `smokefast1536` ROM remained clean on the
+same core and cold-start procedure.
+
+The active runtime delta was the cross-CPU `r60_pf_prehold` policy in
+`r60_planes.c`.  It inferred one transaction from game state, page-owner state,
+and selectors that do not become visible to the SH-2 and 68K simultaneously,
+then overrode the established display hold.  Removing only that policy and
+restoring the original rule—switches already under the game hold are filled by
+the existing 14-row windows—produced `visualfix02.32x`.  Mike's MiSTer pass is
+clean.  Its SHA-256 is
+`fa2b069833876777260a089bfb0769aec2eea82c48a69ac6fe66e406fddd9c0c`.
+
+The exact ROM also passes a cold 9,001-frame ares health run: 8,989 VInts,
+8,992 native ticks, 7,486 publications (0.83280/VInt), 7,766 completed passes,
+and zero span timeouts.  The transition decoder, all 24 workset tests, and all
+three scene fixtures pass.  This retracts the prehold fix only; it does not
+retract the shared sprite assets or page-resident transition decoder.  Any
+future transformation-seam fix must use one owned/published transaction token,
+not independently sampled cross-CPU state.
 The ROM is a storage-and-coverage candidate; it does not yet include a new
 macro-cloud renderer.  The accepted MiSTer ROM was not replaced.
 

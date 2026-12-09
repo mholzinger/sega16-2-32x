@@ -1,3 +1,4 @@
+#include "../../md_src/boot_mailbox.h"
 #include "../../md_src/frontend.h"
 static volatile unsigned frontend_paused;
 /* THE REBUILD, P1 SKELETON (Mike's order, 2026-10-14): the old renderer is DELETED, not
@@ -166,7 +167,6 @@ volatile uint16_t port_tile_dirty;      /* one bit per 4 KB tilemap page */
 volatile uint32_t pp_marks_p2;          /* the port's own mark counter */
 
 extern const uint16_t game_sprites[];   /* 512K WORDS big-endian, cart ROM */
-extern const uint8_t  game_tiles[];     /* 16384 tiles x 64 B, one byte a pixel */
 /* THE TEXT LAYER (R60_TEXT): 64 x 28 cells in text RAM, screen columns 24..63, cell =
  * code (9 bits) | pal (3 bits) << 9, tiles from the tile ROM, 3-bit pixels, pixel 0
  * transparent (native1 compose_text). It is drawn by the slave after the sprites through
@@ -362,7 +362,7 @@ static struct r60_span_lease r60_span_lease;
 #define R60_BARK      (*(volatile uint16_t *)0x26028E28u)  /* backstops at the last edge */
 #define R60_BAR_PEN   255u                                 /* reserved, forced white */
 #define R60_CLK_DARK  254u                                 /* PORTRIGCLK only: reserved, forced black */
-#if defined(R60_RIGSPLIT) && R60_RIGSPLIT >= 4
+#if (defined(R60_RIGSPLIT) && R60_RIGSPLIT >= 4) || defined(R60_CUT_CENSUS)
 #define R60_RS_DARK 253u  /* diagnostic only: through254 and bar255 remain separate */
 #endif
 /* THE NO-READ PUNCH (R60PUNCHTHRU, 2026-11-05). The FG punch zeroed sprite pixels under priority
@@ -377,7 +377,13 @@ static struct r60_span_lease r60_span_lease;
  * price). Its entry follows entry 0's colour with bit 15 set, so where the MD is backdrop it
  * shows what pen 0 shows. Pixels it leaves outside a sprite's spans are through, as the 0s
  * were, and every row clear zeroes them. */
+#if defined(R60_RIGSPLIT) || defined(R60_CUT_CENSUS)
+/* Timing probes paint with pen 255, so give their punch-through writes the
+ * adjacent reserved pen.  Player ROMs retain pen 255 exactly as before. */
+#define R60_THRU_PEN  R60_CLK_DARK
+#else
 #define R60_THRU_PEN  R60_BAR_PEN
+#endif
 #define R60_THRU_4    (R60_THRU_PEN * 0x01010101u)
 static uint16_t r60_thru_cram = 0x8000u;                   /* the pen's CRAM word: entry 0's colour with the through bit, kept by the commit */
 /* THE BACKSTOP IS COUNTED IN VINTS, NOT TICKS.
@@ -432,6 +438,232 @@ void speech_pump_chunk(void);
 #include "r60_clear.inc"             /* the clear passes over the hidden bank, and the text heal */
 #include "r60_macro.inc"             /* macro packets: bind, probe, plan and live draw */
 
+#ifdef R60_CUT_CENSUS
+/* Publish the first complete cut before drawing the persistent result row.
+ * Both CPUs read this record uncached. The marker is written after the values. */
+static uint16_t r60_cut_census[6];
+/* One row per FM span around the first return. The slave owns this table.
+ * Word 0 seals the whole span, including its 68K DONE status or timeout. */
+#define R60_CUT_TRACE_ROWS 16u
+#define R60_CUT_TRACE_WORDS 9u
+static uint16_t r60_cut_trace[R60_CUT_TRACE_ROWS][R60_CUT_TRACE_WORDS];
+static unsigned r60_cut_trace_next, r60_cut_trace_after;
+static __attribute__((noinline)) void r60_cut_trace_open(unsigned flip)
+{
+    const volatile uint8_t *w = (const volatile uint8_t *)((uintptr_t)WRAM_BASE | 0x20000000u);
+    uint16_t *row = r60_cut_trace[r60_cut_trace_next];
+    unsigned flags = r60_cut_publish_flags | (r60_pf_cut_phase & 7u);
+    unsigned a = R60_PKT_A_U[0] == 0xB6B6u, b = R60_PKT_B_U[0] == 0xB6B6u;
+    if (a) flags |= 0x0100u | ((R60_PKT_A_U[1] & 0x2000u) ? 0x0400u : 0u);
+    if (b) flags |= 0x0200u | ((R60_PKT_B_U[1] & 0x2000u) ? 0x0800u : 0u);
+    row[0] = 0;
+    row[1] = (uint16_t)R60_DIAG[0];
+    row[2] = (uint16_t)((w[0x302Au] << 8) | w[0x302Bu]);
+    row[3] = R60_PKTSEQ;
+    row[4] = R60_PKTDONE;
+    row[5] = (uint16_t)((a ? (R60_PKT_A_U[2] & 0xFFu) << 8 : 0u) |
+                        (b ? (R60_PKT_B_U[2] & 0xFFu) : 0u));
+    row[6] = (uint16_t)(flags | (flip ? 0x1000u : 0u));
+    r60_cut_trace_state = 1;
+}
+
+static __attribute__((noinline)) void r60_cut_trace_close(unsigned done)
+{
+    uint16_t *row = r60_cut_trace[r60_cut_trace_next];
+    unsigned i, seal = 0x710Cu;
+    row[7] = (uint16_t)R60_DIAG[0];
+    row[8] = (uint16_t)done;
+    for (i = 1; i < R60_CUT_TRACE_WORDS; ++i) seal ^= row[i];
+    row[0] = (uint16_t)seal;
+    r60_cut_trace_next = (r60_cut_trace_next + 1u) % R60_CUT_TRACE_ROWS;
+    if (!(row[6] & 7u) && ++r60_cut_trace_after == 5u)
+        r60_cut_trace_state = 2;
+}
+
+static __attribute__((noinline)) void r60_cut_trace_draw(void)
+{
+    unsigned i, field, bit;
+    for (i = 0; i < R60_CUT_TRACE_ROWS; ++i) {
+        const uint16_t *row = r60_cut_trace[(r60_cut_trace_next + i) % R60_CUT_TRACE_ROWS];
+        volatile uint16_t *pixels = (volatile uint16_t *)FB_DIR((192u + i) * FB_W);
+        for (field = 0; field < R60_CUT_TRACE_WORDS; ++field)
+            for (bit = 0; bit < 16u; ++bit)
+                *pixels++ = row[field] & (0x8000u >> bit) ? 0xFFFFu : 0xFDFDu;
+    }
+}
+#define R60_CUT_RESULT ((volatile uint16_t *)((uintptr_t)r60_cut_census | 0x20000000u))
+static __attribute__((noinline)) void r60_cut_sample(void)
+{
+    static unsigned start_vints, start_ticks, start_flips, start_dmas;
+    static unsigned active;
+    extern volatile unsigned r60_tb_stats[8];
+
+    if (r60_pf_cut_phase) {
+        if (!active) {
+            start_vints = R60_DIAG[0];
+            start_ticks = R60_DIAG[11];
+            start_flips = R60_DIAG2[11];
+            start_dmas = r60_tb_stats[2];
+            active = 1;
+        }
+    } else if (active) {
+        R60_CUT_RESULT[1] = (uint16_t)(R60_DIAG[0] - start_vints);
+        R60_CUT_RESULT[2] = (uint16_t)(R60_DIAG[11] - start_ticks);
+        R60_CUT_RESULT[3] = (uint16_t)(R60_DIAG2[11] - start_flips);
+        R60_CUT_RESULT[4] = (uint16_t)(r60_tb_stats[2] - start_dmas);
+        R60_CUT_RESULT[5] = R60_CUT_RESULT[1] ^ R60_CUT_RESULT[2] ^
+            R60_CUT_RESULT[3] ^ R60_CUT_RESULT[4] ^ 0xC17Eu;
+        R60_CUT_RESULT[0] = 0xC17Eu;
+    }
+}
+
+static __attribute__((noinline)) void r60_cut_draw(void)
+{
+    unsigned field, bit;
+    for (field = 0; field < 6u; ++field) {
+        uint16_t word = R60_CUT_RESULT[field];
+        volatile uint32_t *row = FB_DIR((212u + field * 2u) * FB_W);
+        for (bit = 0; bit < 16u; ++bit) {
+            uint32_t pixels = word & (0x8000u >> bit) ? 0xFFFFFFFFu : 0xFDFDFDFDu;
+            row[bit] = pixels;
+            row[bit + FB_W / 4u] = pixels;
+        }
+    }
+}
+#endif
+
+#ifdef R60_CUT_FLIP
+static unsigned r60_cut_flip_pending;
+
+static __attribute__((noinline, section(".ramtext2"))) void r60_request_flip(void)
+{
+    uint16_t fs = (MARS_VDP_FBCTL & MARS_VDP_FS) ^ 1u;
+    MARS_VDP_FBCTL = fs;
+    *(volatile uint16_t *)0x20004102u = R60_SHIFTNEXT;
+    r60_fs_want = fs;
+    R60_FPEND = 1;
+    R60_DIAG[1]++;
+    r60_bkp ^= 1u;
+}
+#endif
+
+#ifdef R60_WRAM_PLANES
+/* The launcher build has more room for these helpers in the main code area. */
+#ifdef LAUNCHER
+static R60CODE __attribute__((noinline))
+#else
+static __attribute__((noinline, section(".ramtext2")))
+#endif
+unsigned r60_plane_bank_busy(void)
+{
+    if ((R60_PKTSTAGE(R60_PKTDONE, 1)[1] |
+         R60_PKTSTAGE(R60_PKTSEQ, 1)[1]) & R60_PKT_RETURN)
+        return 1;
+    /* The 68000 releases the bank once it has taken the snapshot. A packet
+     * too large for WRAM falls back to a normal acknowledgement after DMA. */
+    return !R60_DISPHOLD && (R60_PKT_A_U[0] == 0xB6B6u || R60_PKT_B_U[0] == 0xB6B6u);
+}
+#endif
+
+#ifdef R60_RIGSPLIT
+/* The 2026-11-15 dead-option cleanup accidentally removed this probe's only
+ * output path while retaining its counters and build flag.  Paint one row per
+ * phase into rows 196..223.  This remains compiled out of every player ROM. */
+static __attribute__((noinline)) void r60_rs_bars(void)
+{
+    volatile uint32_t *v = RSX + 72;
+    volatile uint16_t *pl = (volatile uint16_t *)(RSX + 100);
+    uint32_t np = RSX[14] - RSX[32 + 14];
+    unsigned r;
+#if R60_RIGSPLIT >= 4
+    {
+        unsigned plot = RSX[12], elapsed = plot - RSX[71];
+        RSX[71] = plot;
+        if (elapsed > RSX[70]) RSX[70] = elapsed;
+    }
+#endif
+    if (np >= 32u) {
+        uint32_t d[32], nv = R60_DIAG[0] - RSX[64], ms = 0, sl = 0, ml;
+        unsigned k;
+        for (k = 0; k < 32u; k++) {
+            uint32_t c = RSX[k];
+            d[k] = c - RSX[32 + k];
+            RSX[32 + k] = c;
+        }
+        RSX[64] = R60_DIAG[0];
+        for (k = 0; k < 11u; k++) sl += d[k];
+        for (k = 0; k < 7u; k++) ms += d[16 + k];
+        ml = ms / 262u;
+        if (!ml) ml = 1u;
+#define R60_RS_LINES(x) ((x) / (np * 184u))
+        v[0] = R60_RS_LINES(d[1]);
+        v[1] = R60_RS_LINES(d[2]);
+        v[2] = R60_RS_LINES(d[3]);
+        v[3] = R60_RS_LINES(d[12]);
+        v[4] = R60_RS_LINES(d[13]);
+#if R60_RIGSPLIT == 2
+        v[3] >>= 1;
+        v[4] >>= 1;
+#endif
+        v[5] = d[4] > d[12] + d[13]
+                 ? R60_RS_LINES(d[4] - d[12] - d[13]) : 0u;
+        v[6] = R60_RS_LINES(d[5]);
+        v[7] = R60_RS_LINES(d[6]);
+        v[8] = R60_RS_LINES(d[7]);
+        v[9] = R60_RS_LINES(d[8]);
+        v[10] = R60_RS_LINES(d[9]);
+        v[11] = R60_RS_LINES(d[10]);
+        sl += d[26] + d[27] + d[28];
+        v[12] = R60_RS_LINES(d[0] + d[26] + d[27] + d[28]) / 2u;
+        v[13] = (262u * nv / np) / 2u;
+        v[14] = R60_RS_LINES(sl) / 2u;
+        v[15] = R60_RS_LINES(d[26]);
+        for (k = 0; k < 7u; k++) v[16 + k] = d[16 + k] / ml;
+        v[23] = nv ? ms / nv / 256u : 0u;
+        v[24] = np;
+        v[25] = nv / 2u;
+        v[26] = R60_RS_LINES(d[27]);
+        v[27] = R60_RS_LINES(d[28]);
+#if R60_RIGSPLIT >= 3
+        for (k = 0; k < 12u; k++) v[k] >>= 3;
+        v[12] >>= 2;
+        v[13] >>= 2;
+        v[14] >>= 2;
+        v[15] >>= 3;
+        v[26] >>= 3;
+        v[27] >>= 3;
+#if R60_RIGSPLIT >= 4
+        v[23] = RSX[70] / (184u * 8u);
+        RSX[70] = 0;
+#else
+        {
+            unsigned irqsum = RSX[65], irqcount = RSX[66];
+            unsigned nirq = irqcount - RSX[69];
+            v[23] = nirq ? (irqsum - RSX[68]) / nirq : 0u;
+            RSX[68] = irqsum;
+            RSX[69] = irqcount;
+        }
+#endif
+#endif
+#undef R60_RS_LINES
+    }
+    for (r = 0; r < 28u; r++) {
+        unsigned length = v[r];
+        unsigned previous = pl[(r60_bkp & 1u) * 28u + r], x;
+        volatile uint32_t *row = FB_DIR((196u + r) * FB_W);
+        if (length > FB_W - 1u) length = FB_W - 1u;
+        for (x = 0; x < (length >> 2); x++) row[x] = 0xFFFFFFFFu;
+        if (length & 3u)
+            row[length >> 2] = 0xFFFFFFFFu <<
+                               (8u * (4u - (length & 3u)));
+        for (x = (length + 3u) >> 2;
+             x < ((previous + 4u) >> 2) + 1u && x < FB_W / 4u; x++)
+            row[x] = 0u;
+        pl[(r60_bkp & 1u) * 28u + r] = (uint16_t)length;
+    }
+}
+#endif
+
 __attribute__((noinline)) static void frontend_slave_pause(void)
 {
     MARS_SYS_COMM6 = FE_SLAVE_IDLE;
@@ -440,6 +672,14 @@ __attribute__((noinline)) static void frontend_slave_pause(void)
         for (delay = 0; delay < 256u; delay++) __asm__ volatile ("nop");
     }
 }
+
+/* The master may acknowledge ready before either main loop samples COMM14. */
+static inline unsigned r60_md_boot_ready(void)
+{
+    uint16_t status = MARS_SYS_COMM14;
+    return status == MARS_BOOT_MD_READY || status == MARS_BOOT_VINT_ACK;
+}
+
 /* ACCEPTED-LINE SLAVE PASS ROADMAP:
  *   accept snapshot/page -> prepare keep/cache decisions -> clear stale spans
  *   -> clear stale text -> plot sprites and punch priority -> redraw text
@@ -460,15 +700,16 @@ R60CODE void s_main(void)
     }
     for (;;) __asm__ volatile ("nop");
 #endif
-    while (MARS_SYS_COMM14 != 0xB007)
-        MARS_SYS_COMM6++;                /* the startup handshake, unchanged */
+    while (!r60_md_boot_ready())
+        MARS_SYS_COMM6++;                /* heartbeat for the 68000 */
 #ifdef LAUNCHER
     { extern void launcher_secondary(void); launcher_secondary(); }   /* r60_launcher.c: until the primary is done with the launcher's page */
 #endif
     /* A cold-boot request can park before the first render pass. */
     if (MARS_SYS_COMM12 == FE_REQUEST) frontend_slave_pause();
-    R60_DIAG[4]++;                       /* slave reached its loop: 0 here means the
-                                          * COMM14 handshake never completed */
+    /* The ready post precedes the master's framebuffer ownership write. */
+    while (!R60_FM_IS_UP) __asm__ volatile ("nop");
+    R60_DIAG[4]++;                       /* slave entered the render loop */
 #ifdef R60_RIGSPLIT
     { unsigned k; for (k = 0; k < 16u; k++) RSX[k] = 0; for (k = 25; k < 32u; k++) RSX[k] = 0; for (k = 32; k < 128u; k++) RSX[k] = 0; RSX[64] = R60_DIAG[0]; RSX[15] = r60_frt(); }
 #endif
@@ -484,13 +725,27 @@ R60CODE void s_main(void)
         uint16_t t0;
         R60_DIAG[5]++;
         speech_pump_chunk();               /* the loop top spins while the slave waits for its next pass */
-        if (!cp_state) r60_clr_pre(bkp);   /* the next clear's extents, where the slave would wait */
+        if (!cp_state
+#ifdef R60_CUT_FLIP
+            && !r60_cut_flip_pending
+#endif
+        ) r60_clr_pre(bkp);   /* the next clear's extents, where the slave would wait */
+#ifdef R60_TEXT_BLANK
+        if (r60_logo_slot != R60_LOGO_IDLE) r60_logo_palette_drain();
+#endif
         /* PHASE 1 -- ACCEPT A SNAPSHOT AND CLAIM ITS PAGE/PASS LEASE. */
         {
             uint16_t seq = R60_SNAPSEQ;
-            if (seq == R60_DRAWSEQ) { RS(26); continue; }   /* no new snapshot yet (RIGSPLIT: bucket 26) */
+            if (seq == R60_DRAWSEQ
+#ifdef R60_WRAM_PLANES
+                && !r60_cut_flip_pending
+#endif
+            ) { RS(26); continue; }   /* retire a pending transfer even while waiting for the next snapshot */
             if (R60_FMDOWN) {                            /* the 68K's span: close it */
                 if (MARS_SYS_COMM0 != R60_SEEN) {
+#ifdef R60_CUT_CENSUS
+                    if (r60_cut_trace_state == 1u) r60_cut_trace_close(MARS_SYS_COMM0);
+#endif
                     R60_FM_UP(); R60_FMDOWN = 0; R60_FMSOON_CLR(); R60_SPANF = R60_GO; R60_DIAG[14]++; R60_EVPUTS(12); MBTG(5);
                     R60_FLIP_NOW();
                 } else if (
@@ -509,11 +764,22 @@ R60CODE void s_main(void)
                     /* under the game's own blank the 68K takes a FAT packet (~150 records, ~190 lines of DMA) and the
                      * slave has nothing to draw: give its span R60_FATSPAN vints. sw113 timed out 9-11 spans a cut,
                      * raised FM under the 68K's DMA, and the scene landed with garbage art */
+#ifdef R60_CUT_CENSUS
+                    if (r60_cut_trace_state == 1u) r60_cut_trace_close(0);
+#endif
                     R60_FM_UP(); R60_FMDOWN = 0; R60_FMSOON_CLR(); R60_SPANF = R60_GO; R60_DIAG[15]++; MBTG(5);
                     R60_FLIP_NOW();
                     { extern void r60_nt_flush(void); r60_nt_flush(); }   /* the rows the 68K had not DMA'd landed nothing: re-send every cell (r60_planes.c) */
                 } else { RS(27); continue; }   /* RIGSPLIT: the 68K span */
             }
+#ifdef R60_CUT_FLIP
+            if (r60_cut_flip_pending) {
+                r60_cut_flip_pending = 0;
+                R60_SPANV = (uint16_t)R60_DIAG[0];
+                r60_request_flip();
+                continue;                        /* recompute bkp after handing off the bank */
+            }
+#endif
             if (R60_FPEND) {                             /* the flip must have taken */
                 if ((uint16_t)(MARS_VDP_FBCTL & MARS_VDP_FS) == r60_fs_want) {
                     R60_FPEND = 0; R60_DIAG2[11]++;
@@ -527,10 +793,15 @@ R60CODE void s_main(void)
             /* Busy claim precedes consumption. A mapper reservation wins by
              * making us roll back before DRAWSEQ, purge or atlas/prep access. */
             if (!r60_ws_claim_latest(&R60_GO,&R60_PAGE_PENDING,&R60_DRAWSEQ,&R60_SNAPSEQ,&go)) continue;
-            R60_PAGE_SLAVE();                /* R60BAKEPAGES: a completed page switch purges the cache first */
+            {
+                uint16_t previous_page_generation = r60_page_seen;
+                R60_PAGE_SLAVE();            /* completed switch: purge every page-derived cache first */
+                if (previous_page_generation != r60_page_seen)
+                    r60_mc_page_changed();
+            }
             /* The accepted GO lease keeps this committed page stable until
              * DONE. Bind once, after its generation/cache boundary. */
-            r60_ws_active = R60_PAGE_CURRENT == R60_WS_PAGE;
+            r60_ws_active = R60_WS_PAGE_VALID(R60_PAGE_CURRENT);
 #ifdef R60_BAKEARTCHECK
             if (!r60_sp_cache.lookups) { unsigned k_; for (k_ = 0; k_ < 8u; k_++) r60_sp_checks[k_] = 0; }
 #endif
@@ -938,7 +1209,7 @@ R60CODE void s_main(void)
                     g = R60_TXTGRP[((unsigned)d >> 9) & 7u];
                     if (g == 0xFFu) continue;
                     base = R60_TXTBASE + g * 8u;
-                    tp = game_tiles + code * 64u;
+                    tp = r60_tile_pixels(code);
                     dst = FB_OVR(y0 * FB_W + col * 8u + r60_xo);
                     R60_DIAG2[2]++;
                     { uint16_t _td = r60_frt();
@@ -950,11 +1221,20 @@ R60CODE void s_main(void)
                         if (txt_gtag[h] != key) {    /* convert once, keep */
                             const volatile uint16_t *lut = R60_TXTLUT + g * 8u; unsigned k3; const uint8_t *tq = tp;
                             for (k3 = 0; k3 < 8u; k3++) L[k3] = lut[k3];
+#ifdef R60_TILES4
+                            (void)tq;
+                            for (k3 = 0; k3 < 8u; k3++) {
+                                uint32_t tr = r60_tile_row(code, k3);
+                                gc[k3 * 2u]      = (L[R60_TPEN(tr, 0)] << 24) | (L[R60_TPEN(tr, 1)] << 16) | (L[R60_TPEN(tr, 2)] << 8) | L[R60_TPEN(tr, 3)];
+                                gc[k3 * 2u + 1u] = (L[R60_TPEN(tr, 4)] << 24) | (L[R60_TPEN(tr, 5)] << 16) | (L[R60_TPEN(tr, 6)] << 8) | L[R60_TPEN(tr, 7)];
+                            }
+#else
                             for (k3 = 0; k3 < 8u; k3++) {
                                 gc[k3 * 2u]      = (L[tq[0]] << 24) | (L[tq[1]] << 16) | (L[tq[2]] << 8) | L[tq[3]];
                                 gc[k3 * 2u + 1u] = (L[tq[4]] << 24) | (L[tq[5]] << 16) | (L[tq[6]] << 8) | L[tq[7]];
                                 tq += 8;
                             }
+#endif
                             txt_gtag[h] = key;
                         }
                     }
@@ -984,6 +1264,13 @@ R60CODE void s_main(void)
         RS(6);
         R60_EVPUTS(6); MBT(go, 7);           /* text done (code 6) */
 /* R60_LTPROBE superseded by the canvas offset above (R60_XOFFPROBE) */
+#ifdef R60_RIGSPLIT
+        r60_rs_bars();
+#endif
+#ifdef R60_CUT_CENSUS
+        if (R60_CUT_RESULT[0]) r60_cut_draw();
+        if (r60_cut_trace_state == 2u) r60_cut_trace_draw();
+#endif
         RS(7);
         R60_DIAG[2]++;
         /* WHAT THE PASS COST AND WHAT IT PUT DOWN. Draw time in slave FRT ticks (184 a
@@ -994,7 +1281,10 @@ R60CODE void s_main(void)
         R60_DIAG2[10] += r60_rowpix;
         {   /* THE WINDOW, HERE, THE MOMENT THE PASS ENDS: slave idle by definition, FM up,
              * and the master is not in the VDP region at all (it only ticks). */
+            unsigned flip;
+#ifndef R60_CUT_FLIP
             uint16_t fs_o;
+#endif
             R60_EVPUTS(10);
             /* PHASE 6 -- PUBLISH PLANES/CRAM, PRESENT, THEN LEASE THE VDP
              * window to the 68K. R60_DONE is posted only after this section. */
@@ -1024,15 +1314,42 @@ R60CODE void s_main(void)
             r60_cram_commit(); R60_DIAG2[3]++;       /* PEN-waited per bank */
             R60_EVPUTS(11);
             RS(9);
-            fs_o = MARS_VDP_FBCTL & MARS_VDP_FS;
-            if ((R60_HOLDFLIP && R60_DISPHOLD == 1u) || (R60_PKTA_LEN[R60_PKTDONE & 1u] & R60_PKTA_DIRECT)) { R60_SHOWN = go; }   /* no flip: under the hold with the shown bank black, or a direct packet just published for this bank */
-            else
-            {
-            MARS_VDP_FBCTL = (uint16_t)(fs_o ^ 1);   /* deferred to the next vblank */
-            *(volatile uint16_t *)0x20004102u = R60_SHIFTNEXT;   /* the odd pixel of the canvas offset, with the flip */
-            r60_fs_want = (uint16_t)(fs_o ^ 1);
-            R60_FPEND = 1; R60_SHOWN = go; R60_DIAG[1]++;
-            r60_bkp ^= 1u;   /* sw226: the physical bank advances only with a flip */
+            flip = !((R60_HOLDFLIP && R60_DISPHOLD == 1u) ||
+                (R60_PKTA_LEN[R60_PKTDONE & 1u] & R60_PKTA_DIRECT));
+#ifdef R60_CUT_FLIP
+            /* The MD views the write bank. A VBlank flip during a return
+             * update can move that bank out of reach mid-DMA. Include a
+             * pending protected stage when publication deferred to an older
+             * packet, so that the older packet can drain in this span. */
+            if (flip &&
+#ifdef R60_WRAM_PLANES
+                r60_plane_bank_busy()
+#else
+                ((R60_PKTSTAGE(R60_PKTDONE, 1)[1] |
+                  R60_PKTSTAGE(R60_PKTSEQ, 1)[1]) & R60_PKT_RETURN)
+#endif
+            ) {
+                r60_cut_flip_pending = 1;
+                flip = 0;
+            }
+#endif
+#ifdef R60_CUT_CENSUS
+            if (r60_cut_trace_state != 2u &&
+                (r60_pf_cut_phase == 4u || r60_cut_trace_state == 1u))
+                r60_cut_trace_open(flip);
+#endif
+            R60_SHOWN = go;
+            if (flip) {
+#ifdef R60_CUT_FLIP
+                r60_request_flip();
+#else
+                fs_o = MARS_VDP_FBCTL & MARS_VDP_FS;
+                MARS_VDP_FBCTL = (uint16_t)(fs_o ^ 1);   /* deferred to the next vblank */
+                *(volatile uint16_t *)0x20004102u = R60_SHIFTNEXT;
+                r60_fs_want = (uint16_t)(fs_o ^ 1);
+                R60_FPEND = 1; R60_DIAG[1]++;
+                r60_bkp ^= 1u;
+#endif
             }
             R60_SEEN = MARS_SYS_COMM0;
             R60_SPANV = (uint16_t)R60_DIAG[0];
@@ -1093,14 +1410,18 @@ static __attribute__((noinline)) void r60_launcher_run(void)
      * framebuffer state is made again after it, the palette is marked for a full resend, and
      * the vblanks it took are not owed to the game. */
     extern unsigned launcher_boot(void);
-    extern void port_launch_region(unsigned region);
     extern void port_frontend_settings(unsigned, unsigned, unsigned);
+    extern uint8_t port_region;
     unsigned choice;
     uint16_t fs_in = MARS_VDP_FBCTL & MARS_VDP_FS;   /* the renderer tracks the write bank from here, it never reads it back */
     uint8_t fm_in = R60_FM_REG & 0x80u;              /* FM as the boot left it */
     choice = launcher_boot();
     if (choice != 0xFFFFFFFFu) {         /* the game has not booted: the region and both switch banks still decide it */
-        port_launch_region(choice & 3u);
+        unsigned region = choice & 3u;
+        /* This runs before the first game tick, so setting the public region byte here is
+         * the same operation the old launcher-only portcode wrapper performed. Keeping it
+         * here avoids growing the already-full generated-code window by one whole function. */
+        if (region < GAME_REGIONS_N) port_region = (uint8_t)region;
         if (choice & 0x80u)              /* the switch sheet was used for this region */
             port_frontend_settings(((choice >> 8) & 7u) | ((choice & 3u) << 3), (choice >> 16) & 0xFFu, choice >> 24);
     }
@@ -1125,7 +1446,7 @@ static __attribute__((noinline)) void r60_launcher_run(void)
 
 R60CODE void m_main(void)
 {
-    r60_comm_init(R60_COMM,8u);R60_COMM_IDLE_MAP=0u;
+    r60_comm_init(R60_COMM,R60_BOOT_PAGE);R60_COMM_IDLE_MAP=0u;
     MARS_SYS_COMM4 = 0;                  /* release the slave */
 #ifdef TC_PADTEST
     /* Controller-only diagnostic: acknowledge the existing MD boot, then stay
@@ -1133,7 +1454,7 @@ R60CODE void m_main(void)
      * The MD owns the screen and ports; no game or renderer runs behind it.
      * Do not enable the legacy TEST_CART SH-2 dispatcher on the R60 boot path. */
     __asm__ volatile ("ldc %0,sr" : : "r" (0xF0u) : "memory");
-    MARS_SYS_COMM14 = 0x600D;
+    MARS_SYS_COMM14 = MARS_BOOT_PRIMARY_READY;
     for (;;) __asm__ volatile ("nop");
 #endif
     r60_boot_banks();
@@ -1160,20 +1481,15 @@ R60CODE void m_main(void)
     MARS_VDP_DISPMODE = MARS_NTSC_FORMAT | MARS_224_LINES
                       | MARS_VDP_PRIO_32X | MARS_VDP_MODE_256;
     R60_GO = 0; R60_DONE = 0;
-    /* THE BOOT CHAIN, and leaving it out cost a build: the master posts 0x600D, the 68K
-     * shim waits for it at md_main.c:7326 before finishing its init, then posts 0xB007,
-     * which releases BOTH the slave's warm-up stub (mars_start.s:621, SILICON FACT 1) and
-     * s_main's own wait. Without 0x600D the first skeleton ran 687 vints with the master
-     * and the game alive, COMM14 reading 0x0000, and the slave never entered its loop.
-     * The warm-up itself needs no carrying -- it lives in mars_start.s, not in the
-     * renderer, so deleting the renderer did not touch it. */
-    MARS_SYS_COMM14 = 0x600D;
-    /* THE MASTER OWNS FM FROM HERE. md_main.c:7380 drops FM at the end of boot ("68K
-     * owns the FB window during gameplay") and the OLD shim raised it again every vint
-     * from the 68K side; the new shim never writes FM at all, by design, so if the
-     * master does not raise it nothing does. Measured when it did not: FM stayed 0 for
-     * the whole run, every SH-2 framebuffer write was dropped, and the rom drew 0 px. */
-    R60_FM_UP();                         /* FM = 1, the steady state */
+    /* The 68000 waits for this signal and the slave heartbeat before taking
+     * FM. The master has finished its initial 32X VDP setup here. */
+    MARS_SYS_COMM14 = MARS_BOOT_PRIMARY_READY;
+    /* Wait for the 68000 to finish its VDP setup before reclaiming the
+     * framebuffer for the launcher or renderer. VInt can acknowledge ready. */
+#ifndef TEST_CART
+    while (!r60_md_boot_ready()) __asm__ volatile ("nop");
+#endif
+    R60_FM_UP();
 #ifdef R60_RIGSPLIT
     { unsigned k; for (k = 16; k < 25u; k++) RSX[k] = 0; RSX[24] = r60_frt(); }
 #endif
@@ -1213,6 +1529,9 @@ R60CODE void m_main(void)
         }
         RM(2);
         r60_planes_prepare();
+#ifdef R60_CUT_CENSUS
+        if (!R60_CUT_RESULT[0]) r60_cut_sample();
+#endif
         RM(5);
         MBTS(4); MBT(R60_GO, 19); MBST(6);   /* prepare end, into the pass running now */
         if (!R60_DISPSET && r60_frame > 120u && R60_DONE == R60_GO && !R60_FMDOWN) {
@@ -1356,18 +1675,9 @@ R60CODE void m_main(void)
             /* COMMIT CRAM THE MOMENT BOTH CONDITIONS HOLD: FM up and still inside
              * vblank. If vblank runs out first the commit is dropped for this frame and
              * counted -- the palette is a frame stale, never torn. */
-            /* FM=1 IS THE STEADY STATE, AND IT HAS TO BE SELF-HEALING. Raising it once
-             * at 0x600D is not enough: md_main.c:7380 drops FM later in its own boot
-             * ("68K owns the FB window during gameplay"), after the master has posted,
-             * and with the new shim nothing on the 68K side ever raises it again. The
-             * first cut raised it only at startup and the rom drew 0 px for the whole
-             * run. Outside the vblank span the master simply holds it up. */
-            /* AND ASSERT IT LATE, WITH FM UP. The SH-side VDP access is gated on FM
-             * in the core (IF.sv:974, `SH_VDP_SEL && ADCR.FM && ...`), and md_main.c
-             * drops FM at the END of its own boot (:7380) -- after the master's init
-             * has run. So the write at init can be thrown away, and measured it was:
-             * the ares SCREENSHOT was byte-identical with and without it. Once, after
-             * the 68K boot is long done and FM is ours. */
+            /* Reassert the display mode after startup. The 68000 can own
+             * the 32X VDP during its setup, so wait for FM and an idle slave
+             * before touching the registers. */
             if (!R60_DISPSET && r60_frame > 120u && R60_FM_IS_UP
                 && R60_DONE == R60_GO) {        /* slave idle: no-overlap rule */
                 MARS_VDP_DISPMODE = MARS_NTSC_FORMAT | MARS_224_LINES

@@ -24,6 +24,10 @@ out.mkdir(parents=True, exist_ok=True)
 def tap(events, frame, button):
     events.extend([(frame, button, 1), (frame + 4, button, 0)])
 
+def taps(events, first, button, count, spacing=20):
+    for i in range(count):
+        tap(events, first + i * spacing, button)
+
 def boot():
     return [(0, 'b', 1), (60, 'b', 0)]
 
@@ -33,7 +37,7 @@ def title():
 cases = [('boot', boot(), 350, 'control', None),
          ('title', title(), 550, 'control', None)]
 nav = boot()
-for f in (100, 120, 140): tap(nav, f, 'down')
+taps(nav, 75, 'down', 9, spacing=9)  # VERSION to CONTROLLER TEST
 tap(nav, 160, 'start')
 nav.extend([(190, 'x', 1), (204, 'x', 0), (210, 'mode', 1), (224, 'mode', 0)])
 tap(nav, 240, 'a'); tap(nav, 240, 'c')  # Return without relying on Start/Mode.
@@ -43,37 +47,42 @@ tap(nav, 300, 'b')
 nav.extend([(600, 'b', 1), (620, 'mode', 1), (632, 'mode', 0), (640, 'b', 0)])
 tap(nav, 720, 'b')
 cases.append(('navigate', nav, 1100, 'fighting', None))
-nav_three = [(f, 'start' if b == 'mode' else b, v) for f, b, v in nav
-             if b not in ('x', 'mode') or f >= 600]
+nav_three = boot()
+tap(nav_three, 300, 'b')
+nav_three.extend([(600, 'b', 1), (620, 'start', 1), (632, 'start', 0), (640, 'b', 0)])
+tap(nav_three, 720, 'b')
 cases.append(('navigate-three', nav_three, 1100, 'control', None))
 
 for n in range(5):
     ev = boot()
-    for i in range(n): tap(ev, 100 + i * 20, 'right')
-    tap(ev, 220, 'down')
-    for i in range(n): tap(ev, 250 + i * 20, 'right')
-    tap(ev, 350, 'down')
-    for i in range(n % 4): tap(ev, 380 + i * 20, 'right')
-    tap(ev, 470, 'b')
-    for f in (600, 700, 800): tap(ev, f, 'start')
+    tap(ev, 80, 'down')  # Leave VERSION at US and select STARTING ROUND.
+    taps(ev, 100, 'right', n)
+    taps(ev, 200, 'down', 5)  # LIVES
+    taps(ev, 310, 'right', (0, 2, 3, 0, 0)[n])
+    taps(ev, 380, 'down', 2)  # DIFFICULTY
+    taps(ev, 430, 'right', (0, 2, 3, 0, 1)[n])
+    tap(ev, 530, 'b')
+    taps(ev, 650, 'start', 6, spacing=100)
     expected = (n + 1, [0x54, 0x98, 0xDC, 0x54, 0x14][n], [4, 2, 3, 4, 4][n])
-    cases.append((f'round{n+1}', ev, 1500, 'control', expected))
+    # The current headless ares `control` profile does not expose directional
+    # events; use the six-button fighting profile for level/DIP navigation.
+    cases.append((f'round{n+1}', ev, 1500, 'fighting', expected))
 
 ev = title()
-for f in (260, 280): tap(ev, f, 'down')
-tap(ev, 310, 'right'); tap(ev, 350, 'b')
-for f in (500, 600, 700): tap(ev, f, 'start')
-cases.append(('title-lives', ev, 1400, 'control', (1, 0x58, 2)))
+taps(ev, 250, 'down', 3)  # Locked coin switches are skipped on the title menu.
+taps(ev, 320, 'right', 2)
+tap(ev, 380, 'b')
+taps(ev, 500, 'start', 6, spacing=100)
+cases.append(('title-lives', ev, 1400, 'fighting', (1, 0x58, 2)))
 ev = boot()
-for f in (100, 120, 140, 160): tap(ev, f, 'right')
-tap(ev, 200, 'down')
-for f in (220, 240, 260, 280): tap(ev, f, 'right')
-tap(ev, 320, 'down')
-for f in (340, 360): tap(ev, f, 'right')
-for f in (400, 420): tap(ev, f, 'down')
+tap(ev, 80, 'down')
+taps(ev, 100, 'right', 4)
+taps(ev, 200, 'down', 5)
+tap(ev, 310, 'left')
+taps(ev, 340, 'down', 4)  # RESTORE ARCADE DEFAULTS
 tap(ev, 450, 'a'); tap(ev, 500, 'b')
-for f in (600, 700, 800): tap(ev, f, 'start')
-cases.append(('defaults', ev, 1500, 'control', (1, 0x54, 4)))
+taps(ev, 600, 'start', 6, spacing=100)
+cases.append(('defaults', ev, 1500, 'fighting', (1, 0x54, 4)))
 if a.case:
     unknown = set(a.case) - {c[0] for c in cases}
     if unknown: ap.error('unknown case: ' + ', '.join(sorted(unknown)))
@@ -98,7 +107,7 @@ def run(case):
     result = dict(case=name, level=ram[-1][0x142]+1, dip=ram[-1][0x1B], lives=ram[-1][0x19])
     if expected:
         assert (result['level'], result['dip'], result['lives']) == expected, result
-        assert any(w[0x28] & 1 for w in ram[900:]), (name, 'did not start')
+        assert any(w[0x26] == 0 and w[0x28] & 1 for w in ram[900:]), (name, 'did not start credited play')
     if name == 'boot':
         assert all(int(r['gameframe']) == 0 for r in rows[40:]), 'arcade boot ran under menu'
     if name == 'title':

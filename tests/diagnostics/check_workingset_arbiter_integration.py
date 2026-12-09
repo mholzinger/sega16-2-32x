@@ -4,8 +4,9 @@ This tests sequential scheduler order, not target memory-order or RV hardware.
 """
 from pathlib import Path
 import re,subprocess,tempfile
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).parent)); from srctext import expanded
 root=Path(__file__).resolve().parents[2]
-s=(root/'sh_src/r60/r60_main.c').read_text()
+s=expanded(root/'sh_src/r60/r60_main.c')
 def function(name):
     match=re.search(r'^[^\n]*\b'+name+r'\([^;\n]*\)\n\{',s,re.M)
     assert match,name
@@ -19,7 +20,8 @@ def function(name):
     # Host alias binding only; execute the original helper body otherwise.
     return text.replace('(volatile uint16_t *)((uintptr_t)&r60_page_gen | 0x20000000u)','&r60_page_gen')
 funcs='\n'.join(function(n) for n in ['r60_ws_reserve_page','r60_ws_commit_page','r60_ws_plan','r60_ws_audio_posted','r60_page_service','r60_ws_pre_ack'])
-p=(root/'sh_src/port_l2.c').read_text();start=p.index('#if defined(R60_WORKSET) && defined(PORT_SOUND)\n        if (mcu[4]');end=p.index('#if defined(PORT_SOUND) && !defined(R60_WORKSET)\n        if (port_snd_r',start)
+# the capture lives in the title's MCU block now (games/<title>/mcu.inc, included by port_l2.c); its #if is resolved
+p=(root/'games/altbeast/mcu.inc').read_text();start=p.index('        if (mcu[4] != 0xFFu && r60_comm_push(');end=p.index('        mcu[2] = ',start)
 capture=p[start:end]
 prefix='''#include <stdint.h>
 #include <assert.h>
@@ -69,8 +71,8 @@ int main(void){
 '''
 # Bind ordering to actual source, rather than claiming extracted whole-main execution.
 loop=s[s.index('        r60_ws_pre_ack();'):]
-assert loop.index('r60_ws_pre_ack();')<loop.index('port_play_tick();')<loop.index('r60_page_service(1u)')<loop.index('r60_event_master_tick();')
-prelude=loop[:loop.index('#endif')]
+assert loop.index('r60_ws_pre_ack();')<loop.index('port_play_tick();')<loop.index('r60_page_service(1u)')   # the event meter's observer went with its option
+prelude=loop[:loop.index('        while (pp_due)')]   # the prelude ends where the native ticks start (its #endif is resolved)
 # Execute the actual no-native-tick prelude (frontend pause/due0).
 no_tick='\nstatic unsigned no_tick_hold(void){\n'+prelude+'return r60_page_hold;}'
 main=main.replace('int main(void){','''int main(void){

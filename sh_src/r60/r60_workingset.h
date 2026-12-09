@@ -97,12 +97,15 @@ static inline void r60_ws_commit(volatile uint16_t *cur,
  * committed page AFTER its generation/cache barrier; no pointer is retained
  * here across calls or page generations. ZB1 only: packed formats decline. */
 #define R60_WS_PAGE 7u
+#ifndef R60_WS_PAGE_VALID
+#define R60_WS_PAGE_VALID(page) ((page) == R60_WS_PAGE)
+#endif
 static inline const volatile uint32_t *r60_ws_zb_find_index(unsigned page,
     const volatile uint32_t *ix, unsigned extent, uint32_t key, unsigned zoom,
     unsigned *pose_index)
 {
     unsigned bytes,n,lo=0,hi,off,at,rows,width;
-    if (page!=R60_WS_PAGE || !ix || extent<16u || (extent&3u) ||
+    if (!R60_WS_PAGE_VALID(page) || !ix || extent<16u || (extent&3u) ||
         !zoom || zoom>1023u) return 0;
     if (ix[0]!=0x5a423100u || ix[3]!=0u) return 0;
     bytes=ix[2];n=ix[1];
@@ -146,7 +149,7 @@ static inline const volatile uint8_t *r60_ws_or_find(unsigned page,
     unsigned pose_count,unsigned rows)
 {
     unsigned bytes,count,off;
-    if(page!=R60_WS_PAGE || !ix || extent<16u || (extent&3u))return 0;
+    if(!R60_WS_PAGE_VALID(page) || !ix || extent<16u || (extent&3u))return 0;
     if(ix[0]!=0x4f523100u)return 0;
     count=ix[1];bytes=ix[2];
     if(ix[3]<1u || ix[3]>255u || bytes<16u || bytes>extent ||

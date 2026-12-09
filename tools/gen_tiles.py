@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Convert altbeast planar tile ROMs to chunky 8bpp for the SH-2 renderer.
+"""Convert planar tile ROMs to chunky 8bpp for the SH-2 renderer.
 
 Output: sh_src/tiles.bin — 16384 tiles x 64 bytes, row-major, one pen
-(0-7) per byte. Same plane significance as tools/decode_gfx.py.
+(0-7) per byte.  The companion unique blob and big-endian uint16 index preserve
+the same logical tile numbers while storing identical tiles only once.
+Same plane significance as tools/decode_gfx.py.
 """
 from pathlib import Path
+import struct
 
 ROOT = Path(__file__).resolve().parent.parent
 import os
@@ -34,4 +37,21 @@ for t in range(ntiles):
             out[i] = (((b2 >> bit) & 1) << 2) | (((b1 >> bit) & 1) << 1) | ((b0 >> bit) & 1)
             i += 1
 (ROOT / 'sh_src' / 'tiles.bin').write_bytes(out)
-print(f'tiles.bin: {ntiles} tiles, {len(out)} bytes')
+unique = []
+numbers = {}
+index = []
+for offset in range(0, len(out), 64):
+    tile = bytes(out[offset:offset + 64])
+    number = numbers.get(tile)
+    if number is None:
+        number = len(unique)
+        numbers[tile] = number
+        unique.append(tile)
+    index.append(number)
+if len(unique) > 0x10000:
+    raise SystemExit('tile dedup index exceeds uint16')
+(ROOT / 'sh_src' / 'tiles_unique.bin').write_bytes(b''.join(unique))
+(ROOT / 'sh_src' / 'tiles_index.bin').write_bytes(
+    b''.join(struct.pack('>H', number) for number in index))
+print(f'tiles.bin: {ntiles} tiles, {len(out)} bytes; '
+      f'{len(unique)} unique, {len(unique) * 64 + len(index) * 2} packed bytes')

@@ -30,3 +30,11 @@ _artbake_win2:
 		.global _artbake_win3
 _artbake_win3:
 		.incbin "artbake_3.bin"
+
+.ifdef R60_ARTBAKE4
+		.section .artbake4, "a"
+		.align  4
+		.global _artbake_win4
+_artbake_win4:
+		.incbin "artbake_4.bin"
+.endif

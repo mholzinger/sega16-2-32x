@@ -123,18 +123,22 @@ for ptag, want in pairs(DIPS) do
 end
 
 local tape = {}
+-- MAME's debugger can change the number of startup frames before the game begins
+-- consuming a frame-numbered tape.  Diagnostic runs may compensate without
+-- rewriting the accepted tape; normal captures keep the exact historical timing.
+local TAPE_SHIFT = tonumber(os.getenv('GD_TAPE_SHIFT') or '0')
 local f = io.open(in_path, 'r')
 if not f then print('GAMEPLAY-DUMP no tape ' .. in_path); manager.machine:exit() end
 for line in f:lines() do
     local fr, name, val = string.match(line, '^(%d+),(%a+),(%d+)')
     if fr and btn[name] then
-        fr = tonumber(fr)
+        fr = tonumber(fr) + TAPE_SHIFT
         tape[fr] = tape[fr] or {}
         table.insert(tape[fr], { btn[name], tonumber(val) })
     end
 end
 f:close()
-print('GAMEPLAY-DUMP TAPE ' .. in_path)
+print(string.format('GAMEPLAY-DUMP TAPE %s shift %+d', in_path, TAPE_SHIFT))
 
 local want, last = {}, 0
 for s in string.gmatch(os.getenv('GD_FRAMES') or '', '%d+') do

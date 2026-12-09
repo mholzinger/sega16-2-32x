@@ -1,0 +1,16 @@
+# Hold B at cold boot, select STARTING ROUND 5, and return to the arcade.
+# The ROM's embedded gameplay tape supplies coin/start after the menu closes.
+0,b,1
+60,b,0
+100,down,1
+104,down,0
+130,right,1
+134,right,0
+150,right,1
+154,right,0
+170,right,1
+174,right,0
+190,right,1
+194,right,0
+220,b,1
+224,b,0

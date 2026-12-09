@@ -9,9 +9,10 @@ from pathlib import Path
 import os
 import subprocess
 import tempfile
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).parent)); from srctext import expanded
 
 ROOT = Path(__file__).resolve().parents[2]
-main = (ROOT/'md_src/md_main.c').read_text()
+main = expanded(ROOT/'md_src/md_main.c')
 shim = (ROOT/'md_src/r60_shim.h').read_text()
 functions = []
 for name, source, packet in [('full', main, 'sc'), ('empty_a', shim, 'ea'),

@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Generate tools/INDEX.md: every script in tools/, what it is for, and who uses it.
+
+    python3 tools/build_tools_index.py            # write tools/INDEX.md
+    python3 tools/build_tools_index.py --check    # exit 1 when it is stale
+
+tools/ is one flat folder of several hundred scripts. This is a lookup, the way
+kit/INDEX.md and FACTS.md are: nothing the build, a test or a current document names is
+moved. One-offs nobody names any more are in tools/attic/, which is not indexed.
+
+Each script gets two labels, both derived, neither written by hand:
+
+  use     build    named by the Makefile, mk/*.mk or a games/<title>/game.mk
+          tool     imported or called by another tool, a test, kit/ or games/
+          script   named by some other tracked non-document file
+          history  named only in documents, or nowhere: a one-off from a past
+                   investigation, kept for the record
+  topic   from the file name (TOPICS below, first match wins)
+
+The purpose is the first line of the module docstring (Python) or of the leading
+comment (Lua, shell).
+"""
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, 'tools', 'INDEX.md')
+
+# topic <- file-name pattern, first match wins
+TOPICS = [
+    ('sound',     r'opm|snd|sound|music|speech|sfx|psg|vgm|wav|upd7759|ym2|seg2|audio|song|pwm'),
+    ('rig',       r'^rig|mister|deploy|fpga'),
+    ('decompile', r'cport|ghidra|decomp|^a68|^hot_|objdispatch|proto|width|census_68k|patch_game|code_stream'),
+    ('arcade',    r'^arc|arcade|mame|oracle|parity|s16b|refdump'),
+    ('ares',      r'ares|^state_|savestate|gameframe|tape|input'),
+    ('art',       r'bake|^gen_|art|sprite|^spr|tile|pal|cram|glow|zoom|atlas|workset|macro|quant'),
+    ('build',     r'build|strip|lint|flag|romcmp|shadow|public|release|stamp|facts|mktext|emit|launcher|ld'),
+    ('measure',   r'census|profile|health|diff|compare|probe|frame|timeline|rate|speed|check|audit|gate|stat'),
+]
+USES = [('build', 'Named by the build files'),
+        ('tool', 'Used by another tool, a test, kit/ or games/'),
+        ('script', 'Named by another tracked file'),
+        ('history', 'One-offs from past investigations: named only in documents, or nowhere')]
+
+
+def tracked():
+    out = subprocess.run(['git', 'ls-files'], cwd=ROOT, capture_output=True, text=True).stdout
+    return [f for f in out.split('\n') if f and os.path.isfile(os.path.join(ROOT, f))]
+
+
+def purpose(path):
+    try:
+        text = open(os.path.join(ROOT, path), errors='replace').read(6000)
+    except OSError:
+        return ''
+    line = ''
+    if path.endswith('.py'):
+        m = re.search(r'^[ \t]*[ru]?("""|\'\'\')\s*(.*?)(\1|\n\s*\n|\Z)', text, re.S | re.M)
+        if m:
+            line = ' '.join(m.group(2).split('\n')[:3])
+    if not line:
+        for l in text.split('\n'):
+            s = l.strip()
+            if s.startswith('#!') or s in ('', '--', '#') or s.startswith(('set ', 'import ', 'local ')):
+                continue
+            if s.startswith(('#', '--', '//')):
+                line = s.lstrip('#-/ ').strip()
+                if line:
+                    break
+            else:
+                break
+    line = re.sub(r'\s+', ' ', line).strip()
+    line = re.split(r'(?<=[a-z0-9)])\.\s', line)[0].rstrip('.')
+    line = line.replace('|', '/')
+    return line[:140]
+
+
+def topic(name):
+    stem = os.path.splitext(name)[0]
+    for t, pat in TOPICS:
+        if re.search(pat, stem):
+            return t
+    return 'other'
+
+
+def build():
+    files = tracked()
+    top = sorted(f for f in files if f.startswith('tools/') and f.count('/') == 1
+                 and not f.endswith(('.md', '.txt', '.json')))
+    texts = {}
+    for f in files:
+        full = os.path.join(ROOT, f)
+        if os.path.getsize(full) > 3_000_000 or f == 'tools/INDEX.md':
+            continue
+        try:
+            texts[f] = open(full, errors='ignore').read()
+        except OSError:
+            pass
+    is_doc = lambda f: f.endswith('.md') or f.startswith(('docs/', 'logs/'))
+    mk = ''.join(t for f, t in texts.items()
+                 if f == 'Makefile' or f.startswith('mk/') or f.endswith('game.mk'))
+    rows = {u: [] for u, _ in USES}
+    for t in top:
+        b = os.path.basename(t)
+        stem = os.path.splitext(b)[0]
+        imp = re.compile(r'\b(?:import|from)\s+%s\b' % re.escape(stem))
+        use = 'history'
+        if b in mk:
+            use = 'build'
+        else:
+            for f, text in texts.items():
+                if f == t or is_doc(f):
+                    continue
+                if b in text or (t.endswith('.py') and imp.search(text)):
+                    if f.startswith(('tools/', 'tests/', 'kit/', 'games/')):
+                        use = 'tool'
+                        break
+                    use = 'script'
+        rows[use].append((topic(b), b, purpose(t)))
+    out = ['# tools/ index', '',
+           'GENERATED by `python3 tools/build_tools_index.py`. Do not edit; `--check` exits 1 when stale.',
+           '', 'A lookup, not a layout: every script stays where it is. Find a script by what it is',
+           'for, and see at a glance whether the build depends on it or it is a one-off.', '',
+           'One-offs that no current document names live in `tools/attic/` (%d files); that folder'
+           % sum(1 for f in files if f.startswith('tools/attic/') and not f.endswith('.md')),
+           'is not indexed and not published.', '',
+           '| use | scripts |', '|---|---|']
+    out += ['| %s | %d |' % (u, len(rows[u])) for u, _ in USES]
+    out += ['| total | %d |' % len(top), '']
+    for u, title in USES:
+        out += ['## %s (%d)' % (u, len(rows[u])), '', title + '.', '',
+                '| topic | script | purpose |', '|---|---|---|']
+        out += ['| %s | `%s` | %s |' % r for r in sorted(rows[u])]
+        out.append('')
+    return '\n'.join(out)
+
+
+def main():
+    text = build()
+    if '--check' in sys.argv[1:]:
+        old = open(OUT).read() if os.path.exists(OUT) else ''
+        if old != text:
+            print('tools/INDEX.md is stale: python3 tools/build_tools_index.py')
+            sys.exit(1)
+        print('tools/INDEX.md up to date')
+        return
+    open(OUT, 'w').write(text)
+    print('tools/INDEX.md: %d lines' % text.count('\n'))
+
+
+if __name__ == '__main__':
+    main()

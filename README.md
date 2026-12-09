@@ -484,6 +484,13 @@ the game: the launcher's artwork is not in the tree. A source build also
 leaves out the sprite macro packets, a small drawing shortcut packed from
 a capture of the running game; the picture is the same without them.
 
+For flashcarts limited to a linear 4 MiB ROM, build the compatibility
+image with `tools/build_line.sh altbeast-compat CARTFLAT=1`. It boots into
+the game with the full music, voice and effects data. A fixed sprite bake
+fits alongside the raw sprite data. Stage it alongside the launcher ROM
+with `tools/release.sh ROM --compat build/port/rom/altbeast-compat.32x`.
+Build both images from the same commit so each carries the release stamp.
+
 What it does contain, by the author's decision:
 
 - The decompiled 68000 program (`games/altbeast/decomp/altbeast.c`, the port in

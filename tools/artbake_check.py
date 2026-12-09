@@ -11,7 +11,7 @@ pitch's sign: 23 of 115 frames under the wrong key) that the pre-link check coul
 
 Exit 1 on any mismatch.
 """
-import argparse, os, struct, sys
+import argparse, os, re, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import s16art, bake_art  # noqa: E402
 
@@ -50,18 +50,26 @@ def main():
     ap.add_argument('--rom', default='sh_src/sprites.bin')
     ap.add_argument('--index', default=None, help='SH-2 address of the index (default: from sh_src/artbake.h or the page-8 scan)')
     ap.add_argument('--pages', type=int, default=None, help='per-level pages to walk (default: from artbake.h, else 1)')
+    ap.add_argument('--page-sound', action='store_true',
+                    help='allow each mapper page to carry a different sound prefix')
     a = ap.parse_args()
     rom = open(a.rom32x, 'rb').read()
     idx = None
+    page_idx = {}
     npages = a.pages
     if a.index:
         idx = int(a.index, 0)
     for hp in ('build/port/sh_src/artbake.h', 'sh_src/artbake.h'):
         if os.path.exists(hp):
             for line in open(hp):
+                m = re.match(r'#define ARTBAKE_PAGE_(\d+)_WIN0_ADDR (0x[0-9A-Fa-f]+)U', line)
+                if m:
+                    page_idx[int(m.group(1))] = int(m.group(2), 0)
                 if line.startswith('#define ARTBAKE_WIN0_ADDR') and idx is None:
                     idx = int(line.split()[2].rstrip('U'), 0)
-                if line.startswith('#define ARTBAKE_PAGES') and npages is None:
+                if line.startswith('#define ARTBAKE_PHYSICAL_PAGES') and a.pages is None:
+                    npages = int(line.split()[2])
+                elif line.startswith('#define ARTBAKE_PAGES') and npages is None:
                     npages = int(line.split()[2])
     if idx is None:   # scan page 8 for the magic
         p = rom.find(b'AB1\0', 0x400000)
@@ -71,14 +79,14 @@ def main():
     if npages is None:
         npages = 1
     W = s16art.load_rom(a.rom)
-    # the music blob must be byte-identical in every page: the 68K reads it through slot 7
-    # whatever page the level put there
-    blob_end = file_off(idx, 8) - 8 * 0x80000
     tot = bad = 0
     for page in range(8, 8 + npages):
-        if page > 8 and rom[page * 0x80000:page * 0x80000 + blob_end] != rom[8 * 0x80000:8 * 0x80000 + blob_end]:
-            print('page %d: the music blob differs from page 8' % page); bad += 1
-        n, b = check_page(rom, idx, page, W)
+        page_address = page_idx.get(page, idx)
+        if not a.page_sound and not page_idx and page > 8:
+            blob_end = file_off(idx, 8) - 8 * 0x80000
+            if rom[page * 0x80000:page * 0x80000 + blob_end] != rom[8 * 0x80000:8 * 0x80000 + blob_end]:
+                print('page %d: the music blob differs from page 8' % page); bad += 1
+        n, b = check_page(rom, page_address, page, W)
         tot += n; bad += b
     print('%s: %d page%s, %d baked frames re-decoded from the rom image, %d bad'
           % (os.path.basename(a.rom32x), npages, 's' if npages > 1 else '', tot, bad))

@@ -36,6 +36,9 @@ typedef unsigned char byte;
  * the 448 KB window this build already owns (NOSPRBAKE=1), executed from the
  * cached cart view. */
 #define PORTCODE __attribute__((section(".portcode"), noinline))
+/* Rare boot-only helpers may live in the fixed low-cart probe gap.  Keeping
+ * them executable from cart avoids spending the final bytes of .portcode. */
+#define PORTGAPCODE __attribute__((section(".r60workerprobe"), noinline))
 /* PORTHOT2 (2026-10-24): a runtime function the profile puts in the hot set
  * (tools/hot_set.txt, kind `runtime`) is compiled into SDRAM region A (.ramtext2, mars.ld)
  * instead of cart; the Makefile passes -DHOT2_<name> for each. One macro per function, so
@@ -882,6 +885,8 @@ void port_sp_root_run(void *fn, uint a, uint b, uint c, uint d, uint e)
 PORTCODE uint port_sp_reset(void *fn, uint a, uint b, uint c, uint d, uint e)
 {
     char here;
+    /* "which stack am I on": the address of a local against the coroutine stack's linker bounds */
+    // cppcheck-suppress comparePointers
     if (&here >= PORT_CORO_BASE && &here < PORT_CORO_TOP) {
         port_sp_resets++;
         port_sp_reset_jump(fn, a, b, c, d, e, (void *)(PORT_CORO_TOP - 64));
@@ -1018,7 +1023,9 @@ PORTCODE uint port_frame_wait(void)
  *
  * The +3s are the same thing without a blank: three vints the arcade's 68K misses
  * outright. Not addressed here.                                                  */
-PORTCODE uint port_frame_hold(void)
+/* Two attract loads use this path per loop; keep the common wait path in the
+ * packed port window and put this cold variant in the executable probe gap. */
+PORTGAPCODE uint port_frame_hold(void)
 {
     if (!mainloop_armed) return 0;          /* nobody is driving; behave as the stub */
     port_watch_hook(0x3980u);   /* MEASUREMENT: a HELD vint, distinct from a wait */
@@ -1155,7 +1162,11 @@ PORTCODE byte port_blank_off(byte v, uint site)
             if (!mainloop_armed) break;          /* not driving: never spin */
             if (++spin > BLANK_MAX_SPIN) break;  /* the clock is not advancing */
             port_blank_paced++;
-            port_frame_wait();                   /* BLOCK, so the game's timer parks */
+            /* The 68K is still inside the scene load here, so it has not reached
+             * wait_frame_flag's latch clear.  Keep the latch set while yielding;
+             * otherwise irq4_handler advances the blink/game clock once per held
+             * vint and the new attract scene starts about twenty ticks ahead. */
+            port_frame_hold();
         }
     }
     blank_saw_load = 0;
@@ -1210,6 +1221,7 @@ PORTCODE static void mainloop_one_frame(void)
     port_watch_hook(0x3334u);   /* MEASUREMENT: after the 68K vint handler */
     if (!coro_live) {
         volatile uint *p = (volatile uint *)PORT_CORO_BASE;
+        // cppcheck-suppress subtractPointers ; two linker symbols bounding one region (mars.ld)
         uint n = (uint)(PORT_CORO_TOP - PORT_CORO_BASE) / 4u, i;
         for (i = 0; i < n; i++) p[i] = CORO_PAINT;
         coro_game_sp = port_ctx_make((void *)PORT_CORO_TOP, coro_entry);
@@ -1318,9 +1330,10 @@ volatile uint port_fn_seq;
  * the seed and the delta chain use. Returns 0 and changes nothing on any
  * disagreement -- a wrong input is worse than a constant one, because it looks
  * computed. */
+#include "../md_src/livepad_queue.h"
 /* Ordinary native emission waits while an unaccepted MCU command is retained.
  * Native RESET retains its original explicit cancellation semantics. */
-PORTCODE unsigned port_sound_mcu_ready(void)
+PORTGAPCODE unsigned port_sound_mcu_ready(void)
 {return ((volatile unsigned char *)WRAM_BASE)[0x30c4u]==0xffu;}
 volatile uint16_t port_live_p1;   /* probe: the raw P1 byte the 68K posted */
 volatile uint port_live_svc;    /* VOLATILE, non-static: LTO folded the static (builder trap 2026-10-17). bit 8 = live pads seen; low byte = service bits pressed (coin1 b0, start1 b4, start2 b5) */
@@ -1342,20 +1355,14 @@ PORTCODE void port_frontend_settings(unsigned packed, unsigned dsw1, unsigned ds
     frontend_dsw2 = dsw2 & 0xFFu;
     frontend_configured = 1;
 }
-#ifdef LAUNCHER
-/* THE LAUNCHER'S REGION (sh_src/r60/r60_launcher.c), before the game's first frame. The region
- * decides the boot (port_region_boot) and which board's default DIP switches the boot reads
- * (GAME_REGIONS_DSW1/2 below); the switches themselves are not touched here, so a launch
- * without a visit to the switch sheet runs that board's own defaults. */
-PORTCODE void port_launch_region(unsigned region)
-{
-    if (!port_game_booted && region < GAME_REGIONS_N) port_region = (byte)region;
-}
-#endif
-PORTCODE static void l2m_io_live(void)
+static inline __attribute__((always_inline)) void l2m_io_live(void)
 {
     /* LIVE PADS (sw211): the 68K posts COMM2 = P1 << 8 | P2 (arcade active-low bytes) and
-     * COMM8 = 0xA5 << 8 | service bits pressed, every vint. They override the capture. */
+     * COMM8 = 0x40 tag | three two-bit action counters | service bits, every vint.
+     * The counters preserve multiple presses between game ticks (notably 15 Hz turbo
+     * during a boss frame); one queued press per button is injected per game tick.
+     * Held/current state still comes from COMM2. */
+    static uint action_seen;
     uint c8 = MARS_SYS_COMM8;
     if (frontend_configured) {
         extern void port_dips_latch(unsigned dsw2);   /* games/<title>/glue.c */
@@ -1364,8 +1371,11 @@ PORTCODE static void l2m_io_live(void)
             DAT_00c42003 = (byte)frontend_dsw1;   /* read once, by the boot */
         port_dips_latch(frontend_dsw2);
     }
-    if ((c8 & 0xFF00u) != 0xA500u) return;
+    if ((c8 & LIVEPAD_MAILBOX_TAG_MASK) != LIVEPAD_MAILBOX_TAG) return;
     {   uint c2 = MARS_SYS_COMM2, svc = c8 & 0xFFu;
+        uint action_edge = livepad_queue_take((c8 >> 8) & LIVEPAD_QUEUE_MASK,
+                                                &action_seen);
+        c2 &= ~(action_edge << 8); /* queue positions are the arcade action bits */
         /* START AS COIN (Mike 2026-10-26: the Miyoo and the Analogue Pocket FPGA core do not see the wired 6-button pad,
          * so X/Y/Z/MODE never arrive and a 3-button pad can only coin with START+A). The common minimal-button MAME
          * mapping: START inserts a coin while the credits cannot pay for a start, and starts once they can. A 1P start
@@ -1615,6 +1625,20 @@ PORTCODE void port_play_tick(void)
     l2m_io_live();                        /* the boot build never applied the capture; the live pads go in here, every tick */
 #ifdef PORT_TAPEPAD
     l2m_io_tape();                        /* measurement: the tape overrides the live pads, by game frame */
+#endif
+#ifdef PORT_FORM
+    {   /* MEASUREMENT ONLY (PORTFORM=N [PORTFORMTICK=T]): raise P1's target form byte 0xFFC06B to
+         * N while in play; the player handler's own form-change dispatch walks the form up, so
+         * the transformation cut runs without a tape that hunts three wolves. Arcade twin:
+         * tools/gameplay_dump.lua GD_FORM / GD_FORM_TICK. Not before game tick T: raised inside
+         * the level intro the cut never switches pages. */
+        volatile unsigned char *w = (volatile unsigned char *)WRAM_BASE;
+        if ((w[0x3028] & 1u) && w[0x006B] < (unsigned char)(PORT_FORM)
+#ifdef PORT_FORM_TICK
+            && ((((unsigned)w[0x302a] << 8) | w[0x302b]) >= (unsigned)(PORT_FORM_TICK))
+#endif
+           ) w[0x006B] = (unsigned char)(PORT_FORM);
+    }
 #endif
     {
         /* WHAT THE TICK COSTS THE RENDERER. The master IS the renderer, and this

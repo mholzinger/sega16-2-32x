@@ -3,7 +3,7 @@
  * CLOCK: the port's primary counts its own vblank interrupts; the loader hands that
  * counter's address over (video_port_clock).
  * PAD: the game's 68K posts the pads once per vblank (COMM2 = P1 << 8 | P2 as the arcade's
- * active-low bytes, COMM8 = 0xA5 << 8 | service bits; md_src/r60_shim.h), but only on a
+ * active-low bytes, COMM8 = the 0x4000 tag | press counters | service bits; md_src/r60_shim.h), but only on a
  * vblank that finds FM down, and it then answers on COMM0. So each flip lowers FM, waits
  * for that answer (or two vblanks), raises FM again and swaps the pages, which the game's
  * own loop does once per frame too. Nothing here asks the 68K for anything else. */
@@ -60,7 +60,7 @@ uint16_t video_vblanks(void) { return (uint16_t)*vints; }
 /* S A C B R L D U in bits 7..0, as the lab's 68K published it. */
 uint16_t video_pad(void) {
 	uint16_t c8 = COMM8;
-	if ((c8 & 0xFF00) != 0xA500) return 0;
+	if ((c8 & 0xC000) != 0x4000) return 0;   /* md_src/livepad_queue.h: LIVEPAD_MAILBOX_TAG under its mask */
 	uint16_t a = (uint16_t)(~(COMM2 >> 8) & 0xFF), p = 0;
 	if (a & 0x20) p |= 0x01;            /* up */
 	if (a & 0x10) p |= 0x02;            /* down */

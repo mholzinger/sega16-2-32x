@@ -1,5 +1,14 @@
 #include "common.h"
+#include "boot_mailbox.h"
 #include "../sh_src/r60/r60_tile_batches.h"
+#ifdef R60_WRAM_PLANES
+#include "../sh_src/r60/r60_wram_planes.h"
+static volatile uint16_t r60_wram_a[R60_WRAM_PLANES_A_MAX] __attribute__((aligned(4)));
+static volatile uint16_t r60_wram_b[R60_WRAM_PLANES_B_MAX] __attribute__((aligned(4)));
+static volatile uint16_t r60_wram_ready;
+static uint16_t r60_wram_na, r60_wram_nb;
+static volatile uint16_t r60_wram_takes, r60_wram_uploads;
+#endif
 volatile uint32_t r60_tb_rx[6]; /* group DMAs, group tiles, largest group, malformed records, zero hits, zero clears */
 static uint8_t r60_tb_blank_resident;
 void r60_tile_vram_reset(void) { r60_tb_blank_resident=0; }
@@ -227,24 +236,14 @@ void fbx_late_blast(void)
 __attribute__((section(".data")))
 void main(void) {
 	*(volatile uint16_t*)0xFFA1D0 = 0;   /* the game-frame counter (shim_vblank); WRAM boots as 0xFFFF */
-	// BOOT-PHASE TRACER: Genesis backdrop colour is visible in ares no matter
-	// what the 32X side does (stage-A red flash proved it). BGR:
-	// RED=entered main; YELLOW=master SDRAM signal; CYAN=slave alive;
-	// GREEN=boot complete [RV=1: SUPERSEDED, nothing sets RV]; game owns the screen.
+	// Show how far startup has reached if either SH-2 stalls.
 	vdp_color(0, 0x00E);                // RED: main entered
 
-	// Wait for BOTH SH-2s to reach their SDRAM-resident code. [RV=1:
-	// SUPERSEDED — this wait was written to precede an RV=1 that v2 removed;
-	// it still earns its place, because the handshake it waits on is what
-	// proves both SH-2s are alive before the game takes the screen.] With RV
-	// set the SH-2s must never touch cart ROM (hardware rule, enforced by
-	// ares; violating it kills their instruction fetch). The
-	// master posts 0x600D on COMM14 from SDRAM; the slave's SDRAM loop
-	// increments COMM6.
+	// Wait for the master's SDRAM ready post and the slave's COMM6 heartbeat.
 #if   defined(CART_SSF) && defined(R60_SOUND)
 	{ extern void cart_bank_set(unsigned slot, unsigned page); cart_bank_set(7, 8); }   /* the music blob's page into slot 7, for good (md_sound.c; the SH-2s are in SDRAM here) */
 #endif
-	while (*mars_comm14 != 0x600D) ;
+	while (*mars_comm14 != MARS_BOOT_PRIMARY_READY) ;
 	vdp_color(0, 0x0EE);                // YELLOW: master is SDRAM-resident
 #define MDSTAGE(col) do { } while (0)
 	{
@@ -253,14 +252,12 @@ void main(void) {
 	}
 	vdp_color(0, 0xEE0);                // CYAN: slave alive too
 
-	// FM=0: 68K owns the FB window during gameplay so the game's remapped
-	// tile-RAM writes (FB staging 0x852000) land. The SH-2 is done with its
-	// VDP init (it posted 0x600D from SDRAM); from here it only touches
-	// FB/CRAM inside the render window, where the shim raises FM first.
+	// Take the framebuffer window for 68000 startup. On the R60 path the
+	// master waits for MARS_BOOT_MD_READY before taking it back.
 	*(volatile uint16_t*)0xA15100 &= 0x7FFF;
 	MDSTAGE(0x0200);                    /* DARK GREEN: heartbeat seen, FM down */
 
-	// UNPAIR MODEL (NOTES.md "REBASE DESIGN v2"): RV stays 0 FOREVER.
+	// During ordinary reads RV is clear, allowing both sides to read the cartridge.
 	// The game executes its REBASED copy through the banked 0x900000
 	// cart window (bank 3 -> cart 0x300000, delta +0x900000): the SH-2s
 	// may touch cart ROM at ANY time, concurrent with the 68K's own
@@ -502,25 +499,16 @@ void main(void) {
 		*(volatile uint32_t*)0x000070 = (uint32_t)&_vblank;
 	}
 
-	vdp_color(0, 0x0E0);                // GREEN: handing to the rebased game
+	vdp_color(0, 0x0E0);                // GREEN: 68000 setup complete
 
-	MDSTAGE(0x6318);                    /* GREY: uploads done, before B007 */
-	*mars_comm14 = 0xB007;              // beacon: shim init complete
-	// HOLD THE GAME until the master's V-ISR is armed (COMM14 = 0xB008,
-	// sh_src/m_main.c): the game's blank-loaded boot card (its frames
-	// 1-19) must meet a live MD-plane channel. Bounded (~4s) so a dead
-	// SH-2 still boots the game for the eye.
-	// The handler (H-int, level 4) must run meanwhile: the master arms
-	// only after its first window, and _vblank returns before the game
-	// hook while game_running == 0. Mask again before the handoff (the
-	// game's boot expects reset state and enables IRQ4 itself).
+	MDSTAGE(0x6318);
+	*mars_comm14 = MARS_BOOT_MD_READY;  // The SH-2s can reclaim the framebuffer.
+
+	// Allow the level-4 handler during the bounded startup wait. A VInt can
+	// acknowledge the ready post, and the handler can publish a later state.
 	{
 		uint32_t hold = 6000000UL;
 		__asm__ __volatile__("move.w #0x2300,%%sr" ::: "memory");
-		/* fold 4: the vint handler may already have taken COMM14 for
-		 * the state word (tag E) -- it only does so after seeing the
-		 * master's B1xx/B008, so E means armed too (vi87 cuts 1-2: this
-		 * loop spun on E for the whole run, screen black) */
 		while ((*mars_comm14 & 0xFE00) != 0xB000
 		       && (*mars_comm14 & 0xF000) != 0xE000 && --hold) ;
 		__asm__ __volatile__("move.w #0x2700,%%sr" ::: "memory");
@@ -583,8 +571,14 @@ void main(void) {
 	{ extern void r60_idle_consume(void);
       extern void frontend_service(void);
       for (;;) {
+#ifdef R60_WRAM_PLANES
+          /* Finish the queued update before the menu takes ownership of VRAM. */
+          if (!r60_wram_ready)
+#endif
           frontend_service();
+#ifndef CART_FLAT
           { extern void cart_bank_service(void); cart_bank_service(); }   /* md_bank.c: COMM10 0x5Bxx = page a slot */
+#endif
           r60_idle_consume();
       } }   /* sw192: the span's packets taken as they land, under the hold */
 #endif

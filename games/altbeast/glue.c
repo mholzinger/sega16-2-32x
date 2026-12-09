@@ -604,7 +604,7 @@ SEC_port_zoom_scale unsigned long long port_zoom_scale(int p_A0)
  *     bclr  #5,0xFFF018              display off
  *     moveq #0,d0    ; jsr 0x397E    1 frame
  * cport_prep calls this after the boot's set_level_palettes (CPORT_AFTER, marker 0x574). */
-PORTCODE void port_region_boot(void)
+PORTGAPCODE void port_region_boot(void)
 {
     extern byte DAT_fffff018;
     extern uint port_frame_wait_n(uint frames);

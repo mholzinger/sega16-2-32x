@@ -12,10 +12,13 @@
 #include <stdint.h>
 #include "md_z80_player.h"
 #include "sound_tab.h"
+#ifdef R60_SOUND_PAGES
+#include "sound_pages.h"
+#endif
 
-/* PAGED (2026-10-31): the blob is page 8 of the SSF2 cart (sh_src/pages_data.s), shown by slot 7
- * since boot (md_main.c pages it once; the SH-2s never read slot 7). Slot 7 is window bank 3,
- * the shim's resting bank, so no bank switch is needed to read it. */
+/* Music starts at the head of slot 7. The SSF build swaps in banks that carry a music
+ * prefix. The linear build stores the full blob there. Both read it through the 32X
+ * adapter's bank-3 window at the same address. */
 #define SND_WIN(off)  (*(const volatile uint8_t *)(0x980000uL + (off)))
 #define BANK_SND      3
 #define BANK_REG      (*(volatile uint16_t *)0xA15104)
@@ -25,8 +28,12 @@
 #define MARS_COMM10   (*(volatile uint16_t *)0xA1512A)
 #define MARS_COMM14   (*(volatile uint16_t *)0xA1512E)
 
-static uint8_t  mus_on, mus_loop, mus_compressed, mus_wr, z80_parked = 1;
+static uint8_t  mus_on, mus_loop, mus_compressed, mus_wr;
 void snd_command(uint8_t cmd);
+#ifdef R60_SOUND_PAGES
+static uint8_t snd_page_index, mus_page_valid = 1;
+static uint8_t mus_render_index = 0xFFu, mus_raw_index = 0xFFu;
+#endif
 static uint8_t  mus_resume;                /* the looping song a ONE-SHOT (round clear, game over, ending: no loop
                                             * point in the rip) interrupted; restarted when the one-shot ends. The
                                             * arcade driver layers the jingle over the song; one Z80 player cannot,
@@ -111,9 +118,11 @@ __attribute__((section(".data"))) static void ym_write_held(uint8_t reg, uint8_t
 __attribute__((section(".data"))) void music_stop(void)
 {
 	mus_on = 0;
+#ifdef R60_SOUND_PAGES
+	mus_render_index = 0xFFu; mus_raw_index = 0xFFu; mus_page_valid = 1u;
+#endif
 	ZBUSREQ = 0x100;
 	{ uint32_t g = 200000; while ((ZBUSREQ & 0x100) && --g) ; }
-	z80_parked = 1;
 	ym_write_held(0x28, 0x00); ym_write_held(0x28, 0x01); ym_write_held(0x28, 0x02);
 	ym_write_held(0x28, 0x04); ym_write_held(0x28, 0x05); ym_write_held(0x28, 0x06);
 	{ volatile uint8_t *psg = (volatile uint8_t *)0xC00011; *psg = 0x9F; *psg = 0xBF; *psg = 0xDF; *psg = 0xFF; }
@@ -150,7 +159,6 @@ __attribute__((section(".data"))) void music_start_ex(uint32_t off, uint32_t len
 	{ volatile uint16_t d; for (d = 0; d < 64; d++) ; }
 	ZBUSREQ = 0x000;
 	ZRESET = 0x100;
-	z80_parked = 0;
 	mus_on = 1;
 	BANK_REG = 3;
 	snd_starts++;
@@ -158,17 +166,22 @@ __attribute__((section(".data"))) void music_start_ex(uint32_t off, uint32_t len
 
 __attribute__((section(".data"))) static void music_feed(void)
 {
-	uint8_t rd, st, fed = 0;
+	uint8_t rd, st;
 	if (!mus_on) return;
+#ifdef R60_SOUND_PAGES
+	if (!mus_page_valid) return;
+#endif
 	BANK_REG = BANK_SND;
 	ZBUSREQ = 0x100;
 	{ uint32_t g = 100000; while ((ZBUSREQ & 0x100) && --g) ; }
 	rd = ZRAM[ZP_RD_BLK]; st = ZRAM[ZP_MSTAT];
-	while ((uint8_t)(mus_wr - rd) < 2u && fed < 1u) {      /* one block a vint: ~40 68K lines, after the DONE post */
+	/* The ring has eight blocks.  Keeping six produced blocks ahead absorbs a
+	 * long Neff/smoke VINT while retaining the established one-block-per-VINT
+	 * producer cost; the old two-block reserve was the audible clipping margin. */
+	if ((uint8_t)(mus_wr - rd) < 6u) {
 		fill_block((uint16_t)(ZP_RING + (((uint16_t)mus_wr & 7u) << 9)));
 		mus_wr++;
 		ZRAM[ZP_WR_BLK] = mus_wr;
-		fed++;
 	}
 	ZBUSREQ = 0x000;
 	BANK_REG = 3;                                     /* the shim's resting bank (md_main.c restores 3 everywhere) */
@@ -182,6 +195,26 @@ __attribute__((section(".data"))) static void music_feed(void)
 }
 
 static uint8_t snd_last_loop;              /* the last looping song started (what a one-shot resumes) */
+#ifdef R60_SOUND_PAGES
+__attribute__((section(".data"))) void snd_page_changed(unsigned page)
+{
+	if (page >= SND_PAGE_COUNT) page = 0u;
+	snd_page_index = (uint8_t)page;
+	if (!mus_on) return;
+	if (mus_render_index != 0xFFu) {
+		const struct snd_page_rend *r = &snd_page_rend[page][mus_render_index];
+		if (!r->intro_len) { mus_page_valid = 0u; return; }
+		if (lz_phase == 0u) { src_off = r->intro; src_len = r->intro_len; }
+		else { src_off = r->loop; src_len = r->loop_len; }
+		loop_off = r->loop; loop_len = r->loop_len;
+		mus_page_valid = 1u;
+	} else if (mus_raw_index != 0xFFu) {
+		const struct snd_page_trk *t = &snd_page_trks[page][mus_raw_index];
+		src_off = t->off; src_len = t->len; loop_off = t->off; loop_len = t->len;
+		mus_page_valid = 1u;
+	}
+}
+#endif
 __attribute__((section(".data"))) void snd_command(uint8_t cmd)
 {
 	unsigned k;
@@ -193,18 +226,33 @@ __attribute__((section(".data"))) void snd_command(uint8_t cmd)
 	}   /* the arcade's stop-all byte (docs/sound/HANDOFF-SOUND.md:310) */
 	for (k = 0; k < SND_REND_COUNT; k++)
 		if (snd_rend[k].cmd == cmd) {
+			uint32_t intro, intro_len, loop, loop_len;
+#ifdef R60_SOUND_PAGES
+			const struct snd_page_rend *r = &snd_page_rend[snd_page_index][k];
+			if (!r->intro_len) { snd_sfx++; return; }
+			intro = r->intro; intro_len = r->intro_len; loop = r->loop; loop_len = r->loop_len;
+			mus_render_index = (uint8_t)k; mus_raw_index = 0xFFu; mus_page_valid = 1u;
+#else
+			intro = snd_rend[k].intro; intro_len = snd_rend[k].intro_len;
+			loop = snd_rend[k].loop; loop_len = snd_rend[k].loop_len;
+#endif
 			{	/* loop_len 0 = a one-shot (tools/build_vgm_music.py: no loop point in the rip) */
-				uint8_t loops = snd_rend[k].loop_len != 0u;
+				uint8_t loops = loop_len != 0u;
 				if (loops) mus_resume = 0;
 				else if (mus_on && mus_loop) mus_resume = snd_last_loop;
 				if (loops) snd_last_loop = cmd;
-				music_start_ex(snd_rend[k].intro, snd_rend[k].intro_len, loops, 1, snd_rend[k].loop, snd_rend[k].loop_len);
+				music_start_ex(intro, intro_len, loops, 1, loop, loop_len);
 			}
 			return;
 		}
 	{	const struct snd_ent *e = &sndmap[cmd];
 		if (e->type == SND_MUSIC) {                 /* a music command the renderer did not cover: raw track */
+#ifdef R60_SOUND_PAGES
+			const struct snd_page_trk *t = &snd_page_trks[snd_page_index][e->idx];
+			mus_raw_index = e->idx; mus_render_index = 0xFFu; mus_page_valid = 1u;
+#else
 			const struct snd_trk *t = &snd_trks[e->idx];
+#endif
 			/* the jingle songs 0xB1/0xB2/0xD3 (SOUND_DRIVER.md:69) have EMPTY captures (one 0xFF):
 			 * starting one replaced the playing song with nothing, and the YM2612's held notes
 			 * and the PSG's last square hummed until the player reported its end (Mike on psg1,

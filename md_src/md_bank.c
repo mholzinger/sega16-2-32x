@@ -14,6 +14,7 @@
  * slot's owner is the only requester (the stream lane owns slot 7).
  */
 #include "common.h"
+#ifndef CART_FLAT
 
 #define BANK_RAM __attribute__((section(".data"), noinline))
 #define COMM10 (*(volatile uint16_t*)MARS_COMM10)
@@ -38,11 +39,39 @@ BANK_RAM void cart_bank_set(unsigned slot, unsigned page)
 BANK_RAM void cart_bank_service(void)
 {
 	uint16_t v = COMM10;
-	if ((v & 0xFF00u) == 0x5B00u) { cart_bank_set((v >> 5) & 7u, v & 31u); COMM10 = 0; }
+	if ((v & 0xFF00u) == 0x5B00u) {
+		unsigned page = v & 31u;
+#if defined(R60_COMPACT_PAGES) && !defined(R60_PAGE_PACKED)
+		/* The SH-2 keeps stable logical level identities 8..12.  On the
+		 * compact cartridge, rounds 1 and 2 share physical page 9, and the
+		 * later two pages slide down by one.  Page 7 (the smoke working set)
+		 * and every unrelated mapper request remain unchanged. */
+		if (page >= 10u && page <= 12u) page--;
+#endif
+		cart_bank_set((v >> 5) & 7u, page);
+#ifdef R60_SOUND_PAGES
+		if (((v >> 5) & 7u) == 7u
+#ifdef R60_WORKSET_PHASE2
+		    && page == R60_WORKSET_PHASE2_PAGE) {
+			/* The phase page duplicates page 8's sound prefix.  Its physical
+			 * page number is not a sound-page index. */
+			extern void snd_page_changed(unsigned page_index);
+			snd_page_changed(0u);
+		}
+		else if (((v >> 5) & 7u) == 7u
+#endif
+		         && page >= 8u && page <= 11u) {
+			extern void snd_page_changed(unsigned page_index);
+			snd_page_changed(page - 8u);
+		}
+#endif
+		COMM10 = 0;
+	}
 #ifndef R60_SOUND
 	/* No music lane in this build, so nothing consumes the port's sound commands and the
 	 * first one would hold the mailbox forever (port_l2.c posts only when it reads 0). */
 	else if ((v & 0xFF00u) == 0x5A00u) COMM10 = 0;
 #endif
 }
+#endif
 

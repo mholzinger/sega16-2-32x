@@ -4977,24 +4977,66 @@ out = [_spawn_dispatch(_c) for _c in out]
 _pass_report('scripted spawn: allocator failure returns 0', _sd[0], 1)
 _pass_report('scripted spawn: dispatch gated on the allocator, not a stray carry', _sd[1], 1)
 
-# ---- THE COLOUR-CYCLE STREAMER READS ITS TABLE LONGS MISALIGNED ----------------------
-# prog68k 0x30F2-0x30FE: `move.w (a0)+,d0` then four `move.l (a0)+,(a1)+` -- the entry
-# is a word followed by four longs, so the longs sit at table + 18k + 4: 2 mod 4 for
+# ---- THE COLOUR-CYCLE STREAMER USES BYTE OFFSETS FOR PALETTE DESTINATIONS ------------
+# The 68K computes iVar2 as a byte offset into palette RAM.  Ghidra typed
+# DAT_00840000 as ushort, so `&DAT_00840000 + iVar2` scales that offset by two in C.
+# For palette set 20 this sends the first two colours to set 40 and leaves the intended
+# flame pen at its static value.  Spell all four intended destinations as byte addresses.
+# The accepted tile pack also learned the old set-40 value as provisional identity, so its
+# first long remains a deliberate compatibility mirror until that pack is replaced.
+#
+# The table longs are also misaligned.  prog68k 0x30F2-0x30FE does `move.w (a0)+,d0`
+# followed by four `move.l (a0)+,(a1)+`; the entry is a word followed by four longs,
+# so the longs sit at table + 18k + 4: 2 mod 4 for
 # half the entries. Ghidra: `*(undefined4 *)(puVar4 + 1)` on a short pointer; the SH-2
 # masks the low bits of a longword load and reads the long one word EARLY. Measured
 # rd41 f1192 vs arcade f1200: palette set 20 = 0004 0a00 100f ... where the arcade's is
 # 0a00 100f 100f ... (its 0004 is the entry's leading word), set 21 word 6 = 305f (the
 # spill). LD32U is the unaligned loader every other table read already uses.
-_cc = [0]
-def _streamer_ld32(txt):
+_cc = [0, 0, 0]
+def _streamer_fix(txt):
     m = re.search(r'uint colour_cycle_streamer\([^)]*\)\s*\n\{.*?\n\}', txt, re.S)
     if not m:
         return txt
-    body, k = re.subn(r'\(\*\(undefined4 \*\)\(puVar4 \+ ([1357])\)\)', r'LD32U((puVar4 + \1))', m.group(0))
-    _cc[0] += k
+    body = m.group(0)
+    destinations = (
+        (r'ST32\(\(&DAT_00840000 \+ iVar2\),',
+         r'ST32((0x06027000u + iVar2),'),
+        (r'ST32\(\(&DAT_00840004 \+ iVar2\),',
+         r'ST32((0x06027004u + iVar2),'),
+        (r'ST32\(\(iVar2 \+ 0x06027008u\),',
+         r'ST32((0x06027008u + iVar2),'),
+        (r'ST32\(\(iVar2 \+ 0x0602700Cu\),',
+         r'ST32((0x0602700Cu + iVar2),'),
+    )
+    for pattern, replacement in destinations:
+        body, k = re.subn(pattern, replacement, body)
+        _cc[0] += k
+    body, k = re.subn(r'\(\*\(undefined4 \*\)\(puVar4 \+ ([1357])\)\)', r'LD32U((puVar4 + \1))', body)
+    _cc[1] += k
+    # Palettes 20/21 are the transformation flame.  They are shown by the MD
+    # tile plane, whose 3-bit green cannot represent the arcade's orange ramp.
+    # The global rounded quantiser chooses one level too bright (30DF becomes
+    # yellow); lower just this ramp to the nearest available MD levels.
+    body, k = re.subn(
+        r'(ST32\(\(0x0602700Cu \+ iVar2\), LD32U\(\(puVar4 \+ 7\)\)\);)',
+        r'''\1
+      if (iVar2 == 0x140 || iVar2 == 0x150) {
+        volatile ushort *_cycle = (volatile ushort *)(0x06027000u + iVar2);
+        int _j;
+        for (_j = 1; _j < 8; _j++) {
+          ushort _c = _cycle[_j];
+          if ((_c & 0xf00f) == 0x300f && (_c & 0x00f0) >= 0x0050) _cycle[_j] = _c - 0x20;
+        }
+      }
+      ST32((0x06027000u + iVar2 * 2), LD32U((void *)(0x06027000u + iVar2)));   /* accepted provisional-palette mirror */''',
+        body, count=1)
+    _cc[2] += k
     return txt[:m.start()] + body + txt[m.end():]
-out = [_streamer_ld32(_c) for _c in out]
-_pass_report('colour_cycle_streamer: table longs through LD32U', _cc[0], 4)
+out = [_streamer_fix(_c) for _c in out]
+_pass_report('colour_cycle_streamer: palette destinations are byte addressed', _cc[0], 4)
+_pass_report('colour_cycle_streamer: table longs through LD32U', _cc[1], 4)
+_pass_report('colour_cycle_streamer: flame ramp adapted and provisional mirror retained', _cc[2], 1)
 
 # 0xDA74 copies the petrified-enemy template selected by 0xD9F6. All five
 # templates in the 0xDE22 pointer table are word-aligned, not long-aligned.
@@ -6082,6 +6124,72 @@ def _a678_restore(_blk):
     return '\n'.join(_res)
 out = [_a678_restore(_c) for _c in out]
 _pass_report('  and the matching A6 restore published', _a678r[0], 1)
+
+# ---- BOSS RECORD TABLES ARE TEN BYTES: EVERY OTHER LONG IS UNALIGNED ----------
+#
+# Both boss installers consume a ten-byte record.  Its last four bytes are copied
+# to object +0x30 as the signed collision-box offsets:
+#
+#     move.l (A5)+,(0x30,A6)
+#
+# The destination already became ST32, but the generic unaligned pass left the
+# nested source as `*(undefined4 *)(p_A5 + 3)`.  Records 0, 2, 4, ... put that
+# source at address 2 mod 4.  The 68000 accepts the load; the SH-2 reads the
+# preceding aligned word.  In round one this gave slots 40/42/44/46 collision
+# boxes made from the Y coordinate plus the first two offset bytes.  Slot 46 then
+# hit the player four game ticks late (arcade 0x74CF, port 0x74D3).
+_BOSS_HITBOX_HELPERS = {'FUN_00017774', 'FUN_000180c2'}
+_boss_hitboxes = [0]
+def _boss_hitbox_copy(_blk):
+    _res, _cur = [], None
+    for _ln in _blk.split('\n'):
+        _dm = re.match(r'^(?:uint|ulonglong) (\w+)\(', _ln)
+        if _dm:
+            _cur = _dm.group(1)
+        if _cur in _BOSS_HITBOX_HELPERS:
+            _ln, _n = re.subn(
+                r'\(\*\(undefined4 \*\)\(p_A5 \+ 3\)\)',
+                r'LD32U((p_A5 + 3))', _ln)
+            _boss_hitboxes[0] += _n
+        _res.append(_ln)
+        if _ln == '}':
+            _cur = None
+    return '\n'.join(_res)
+out = [_boss_hitbox_copy(_c) for _c in out]
+_pass_report('boss installers: unaligned collision-box tuple loaded byte-wise',
+             _boss_hitboxes[0], 2)
+
+# ---- RNG RETURNS D0; GHIDRA MISTOOK THE ROUTINE FOR VOID ---------------------
+#
+# 0x03FBE advances the 32-bit state in D1, but it deliberately leaves a result
+# in D0 for its five callers.  The low word is the newly folded random value;
+# the high word is the old state's high word.  Most callers mask the low word,
+# while 0x19720 later swaps D0 and also consumes that preserved high word.
+# Ghidra emitted the state update correctly but declared the routine void, so
+# the generic uint promotion supplied `return 0` and made every choice index 0.
+_rng_returns = [0]
+def _rng_return(_blk):
+    if not re.search(r'^uint rng_next\([^)]*\)', _blk, re.M):
+        return _blk
+    _body = '''uint rng_next(void)
+{
+  uint old_state = _DAT_fffff014;
+  uint product;
+  ushort folded;
+
+  if (old_state == 0) old_state = 0x2a6d365a;
+  product = old_state * 0x29;
+  folded = (ushort)((ushort)product + (ushort)(product >> 0x10));
+  _DAT_fffff014 = ((uint)folded << 0x10) | (product & 0xffff);
+  return (old_state & 0xffff0000) | folded;
+}'''
+    _blk, _n = re.subn(r'uint rng_next\([^)]*\)\s*\n\{.*?\n\}',
+                        _body, _blk, count=1, flags=re.S)
+    _rng_returns[0] += _n
+    return _blk
+out = [_rng_return(_c) for _c in out]
+_pass_report('rng_next: publish the full D0 result preserved by the 68K routine',
+             _rng_returns[0], 1)
 
 # ---- THE BOSS INSTALLERS: EACH HELPER CALL OWNS A SLOT AND A TABLE ENTRY ------
 #

@@ -164,6 +164,10 @@ int main(int argc, char **argv)
     uint8_t packet_with_empty_row[16] = {
         0, 2, 0, 4, 0, 1, 0, 1, 1, 2, 3, 4, 0, 0, 0, 0
     };
+    uint8_t packed_packet[16] = {
+        'N', '4', 'P', 0, 0, 0, 0, 4, 0, 1, 0, 4,
+        0, 1, 0x12, 0x34
+    };
     uint32_t spans[4] = {
         0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu
     };
@@ -246,6 +250,15 @@ int main(int argc, char **argv)
                                framebuffer, 80, &stores));
     assert(stores == 0u && framebuffer[20u * 80u + 10u] == 0xA5A5A5A5u);
     macro_record.draw_x = 0;
+    macro_record.packet = packed_packet;
+    macro_record.packet_bytes = 12;
+    macro_record.codec = 1;
+    framebuffer[20u * 80u + 10u] = 0xA5A5A5A5u;
+    assert(r60_mc_packet_preflight(&macro_record, 0, 320, 224, &stores));
+    assert(r60_mc_draw_packet(&macro_record, 0, 320, 224, 0x20,
+                              framebuffer, 80, &stores));
+    assert(stores == 1u && framebuffer[20u * 80u + 10u] == 0x21222324u);
+    macro_record.codec = 0;
     free(framebuffer);
     macro_record.packet = packet_with_empty_row;
     macro_record.packet_bytes = sizeof(packet_with_empty_row);
@@ -343,8 +356,30 @@ int main(int argc, char **argv)
             for (slot = 0; slot < 64u; slot++) {
                 if (r60_mc_admit(&view, words + slot * 8u, 64u - slot, 8u,
                                  &pattern) && !pattern.first) {
+                    unsigned item, drew = 0u;
                     found++;
                     assert(pattern.records && pattern.records < 64u);
+                    for (item = 0; item < pattern.records; item++) {
+                        unsigned expected_stores, actual_stores;
+                        assert(r60_mc_pattern_record(&pattern, item,
+                                                    &macro_record));
+                        if (!macro_record.packet) continue;
+                        assert(r60_mc_packet_preflight(&macro_record, 0, 320,
+                                                       224,
+                                                       &expected_stores));
+                        framebuffer = (uint32_t *)calloc(
+                            80u * 224u, sizeof(*framebuffer));
+                        assert(framebuffer);
+                        assert(r60_mc_draw_packet(&macro_record, 0, 320, 224,
+                                                  (unsigned)(macro_record.palette
+                                                             >> 2) << 4,
+                                                  framebuffer, 80,
+                                                  &actual_stores));
+                        assert(actual_stores == expected_stores);
+                        free(framebuffer);
+                        drew++;
+                    }
+                    assert(drew);
                 }
             }
             assert(found == 1u);

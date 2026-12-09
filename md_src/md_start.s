@@ -473,10 +473,9 @@ fmgate_ret:							/* via the game's rte, SR=2700 */
 fmgate_partb:
 		movem.l	d0-d1/a0,-(sp)
 		/* C hooks (md_main.c partb_hook / partb_end_hook), assembled only
-		 * under PARTB_HOOK (TILESLIM builds) so the line's
-		 * vint path is byte-for-byte untouched otherwise. The slim cart
-		 * fetch runs in the first one: after the game's IRQ4, before the
-		 * FM raise. C clobbers a1 too. */
+		 * under PARTB_HOOK (PARTBHOOK=1) so the line's
+		 * vint path is byte-for-byte untouched otherwise. The first one runs
+		 * after the game's IRQ4, before the FM raise. C clobbers a1 too. */
 .ifdef PARTB_HOOK
 		move.l	a1,-(sp)
 		jsr		partb_hook

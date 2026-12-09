@@ -6,7 +6,7 @@
 __attribute__((noinline)) static int frontend_vblank_pause(void)
 {
     if (!frontend_paused) return 0;
-    if (MARS_SYS_COMM14 == 0xB007u) MARS_SYS_COMM14 = 0xB008u;
+    if (MARS_SYS_COMM14 == MARS_BOOT_MD_READY) MARS_SYS_COMM14 = MARS_BOOT_VINT_ACK;
     pp_due = 0; r60_frame++;
     return 1;
 }
@@ -24,17 +24,9 @@ void visr_vbi(void)
     R60_DIAG[0]++;
     if (frontend_vblank_pause()) return;
     if (R60_FM_IS_UP) R60_DIAG2[0]++; else R60_DIAG2[1]++;   /* V-ISR entries by FM state */
-    /* ANSWER THE 68K'S BOOT HOLD. md_main.c:7738-7754: the shim posts COMM14=0xB007
-     * and then SPINS until the master answers 0xB008 ("hold the game until the
-     * master's V-ISR is armed"), 6,000,000 iterations deep -- about 1,900 frames at
-     * 7.67 MHz. MEASURED on the skeleton before this line: the 68K's own vint counter
-     * 0xFFB0F0 read 2 at frame 700 and md_consume's body ran ONCE for packet A in 700
-     * frames, so no MD-plane packet could ever be taken however well it was formed.
-     * ANSWER ON SEEING 0xB007, NOT ON THE FIRST ENTRY: the first cut posted 0xB008
-     * from the V-ISR's first vint, which lands BEFORE the shim posts 0xB007 -- the
-     * shim then overwrote it and waited for an answer that had already been given.
-     * COMM14 read 0xB007 for the whole run and the 68K vint count stayed at 2. */
-    if (MARS_SYS_COMM14 == 0xB007u) MARS_SYS_COMM14 = 0xB008u;
+    /* Acknowledge the 68000's ready post on the first VInt that observes it.
+     * The paused frontend acknowledges it too, before entering this path. */
+    if (MARS_SYS_COMM14 == MARS_BOOT_MD_READY) MARS_SYS_COMM14 = MARS_BOOT_VINT_ACK;
     R60_DIAG[6] = MARS_SYS_COMM14;       /* the 68K's beacon, as the master sees it */
     /* CRAM COMMIT (REBUILD section 2 step 3), and leaving it out is why the first board
      * launch was BLACK while ares counted 2,427 sprites drawn: the framebuffer held

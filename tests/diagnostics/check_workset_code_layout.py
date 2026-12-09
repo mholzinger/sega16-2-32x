@@ -75,9 +75,9 @@ with tempfile.TemporaryDirectory(prefix='workset-code-') as directory:
     assert '.r60wsreject' not in default.read_text() and '__r60_ws_code_' not in default.read_text()
     assert active.read_text().count('\t.spriteworkset ') == 1
     assert active.read_text().index('.spriteworkset ') < active.read_text().index('.text 0x02000000')
-    for bad in ('0', '4096', '8193', '8192 8192'):
+    for bad in ('0', '4095', '8193', '8192 8192'):   # 4096 became a legal size with the line's R60WORKSETCODE=4096
         command([sys.executable, str(ROOT/'tools/gen_ld_ssf.py'), str(base), str(tmp/'bad.ld'),
-                 '--workset-code='+bad], error='workset code mode must be8192 or fixed')
+                 '--workset-code='+bad], error='workset code mode must be4096,8192 or fixed')
     command([sys.executable, str(ROOT/'tools/gen_ld_ssf.py'), str(base), str(tmp/'duplicate.ld'),
              '--workset-code=8192', '--workset-code=8192'], error='no duplicate')
     command([sys.executable, str(ROOT/'tools/gen_ld_ssf.py'), str(base), str(tmp/'mixed.ld'),
@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix='workset-code-') as directory:
     assert off['.pages'][1] == on['.pages'][1]
     for defs, error in ((['CART_SSF=1'], 'requires R60_WORKSET'),
                         (['R60_WORKSET=1'], 'requires CART_SSF'),
-                        (['CART_SSF=1', 'R60_WORKSET=1', 'R60_WORKSET_CODE=4096'], 'must be8192')):
+                        (['CART_SSF=1', 'R60_WORKSET=1', 'R60_WORKSET_CODE=4095'], 'must be4096 or8192')):
         args = [AS, '--isa=sh2', '-big']
         for value in defs:
             args += ['--defsym', value]
@@ -164,7 +164,7 @@ with tempfile.TemporaryDirectory(prefix='workset-code-') as directory:
     checker.inspect(readonly)
     body = sections(link(readonly))['.spriteworkset'][1]
     assert body[0x7dfc0:0x7dfcc] == b'11112222\x12\x34\x56\x78'
-    for obj, error in ((object_(8196), 'exceeds8192-byte cap'),
+    for obj, error in ((object_(8196), 'exceeds reserved cap'),
                         (object_(0), 'entry section empty'),
                         (object_(0, extra='.section .rodata,"a"\n.long 1\n'), 'entry section empty'),
                         (object_(8, prefix=4), 'entry must be first'),
@@ -270,25 +270,19 @@ with tempfile.TemporaryDirectory(prefix='workset-code-') as directory:
             '-DR60_WORKSET_CODE=8192', '-I'+str(tmp), '-I'+str(ROOT/'sh_src/r60'),
             '-c', str(ROOT/'sh_src/r60/r60_sprite_blocks_code.inc')]
     command([*args, '-o', str(obj)])
-    proof = checker.inspect(obj)
-    assert proof['external_symbols'] == ['___udivsi3']
+    # the line's code object carries the macro entry only (the block and transition
+    # entries were compiled out with their options), as mk/rom.mk passes --entry
+    ENTRY = '_r60_mc_code_draw_packet_ready'
+    proof = checker.inspect(obj, ENTRY)
+    assert set(proof['external_symbols']) <= {'___udivsi3'}   # the macro entry divides nothing; the helper stays the only legal external
     closure = sections(link(obj))['.spriteworkset'][1]
     assert closure[-64:] == b'\xff'*64
-    page_object_sections = sections(obj)
-    fixed_actual = actual/'fixed'
-    fixed_actual.mkdir()
-    fixed_obj = fixed_actual/'r60_sprite_blocks_code.o'
-    fixed_args = [x for x in args if x != '-DR60_WORKSET_CODE=8192']
-    command([*fixed_args, '-DR60_WORKSET_CODE_FIXED=1', '-o', str(fixed_obj)])
-    assert checker.inspect(fixed_obj)['external_symbols'] == ['___udivsi3']
-    fixed_target = sections(link(fixed_obj, script=near, pages=pages_off))
-    for name in ('.r60wscomp.text', '.rodata'):
-        assert sections(fixed_obj)[name][1] == page_object_sections[name][1]
-    assert fixed_target['.spriteworkset'][1] == page
+    # The fixed placement links only the block entry (gen_ld_ssf.py asserts _r60_sb_code_run),
+    # which the line no longer compiles; its layout is covered above with synthetic objects.
     lto = actual/'lto.o'
     command([*args, '-flto', '-o', str(lto)])
     try:
-        checker.inspect(lto)
+        checker.inspect(lto, ENTRY)
     except ValueError as error:
         assert 'LTO' in str(error)
     else:

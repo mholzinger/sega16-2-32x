@@ -114,9 +114,57 @@ R60CODE static inline uint16_t r60_cram_eff(unsigned b, unsigned p)
     {   unsigned pl = R60_BANKPAL_U[b]; if (pl > 63u) pl = b;
         return PAL_SH[1024u + pl * 16u + p]; }
 }
+#ifdef R60_TEXT_BLANK
+#define R60_LOGO_WHITE 0x7FFFu
+#define R60_LOGO_RED 0x100Fu
+#define R60_LOGO_IDLE 16u
+static uint8_t r60_logo_slot = R60_LOGO_IDLE;
+
+static __attribute__((noinline)) void r60_logo_palette_drain(void)
+{
+    if (!R60_FM_IS_UP || !(MARS_VDP_FBCTL & MARS_VDP_VBLK)) return;
+    unsigned slot = r60_logo_slot;
+    uint16_t next = R60_POOLCOL[slot];
+    if (next == R60_LOGO_WHITE || next == R60_LOGO_RED) {
+        unsigned pen = R60_POOLBYTE(slot);
+        ((volatile uint16_t *)0x20004200u)[pen] = next == R60_LOGO_WHITE ? 0x7FFFu : 0x001Fu;
+        r60_cram_shadow[pen] = next;
+    }
+    r60_logo_slot = R60_LOGO_IDLE;
+}
+
+static __attribute__((noinline)) void r60_logo_palette_queue(void)
+{
+    extern char WRAM_BASE[];
+    const volatile uint8_t *w = (const volatile uint8_t *)((uintptr_t)WRAM_BASE | 0x20000000u);
+    uint8_t step = w[0x3031u];
+    if (step != 0x0Cu && step != 0x14u) {
+        r60_logo_slot = R60_LOGO_IDLE;
+        return;
+    }
+    /* The flashing logo recolours a dedicated text pen in place. It can
+     * still be referenced by the front bank until the next VBlank. */
+    if (r60_logo_slot == R60_LOGO_IDLE) {
+        for (unsigned slot = 0; slot < R60_LOGO_IDLE; slot++) {
+            uint16_t prev = r60_cram_shadow[R60_POOLBYTE(slot)];
+            uint16_t next = R60_POOLCOL[slot];
+            if ((prev == R60_LOGO_WHITE && next == R60_LOGO_RED) ||
+                (prev == R60_LOGO_RED && next == R60_LOGO_WHITE)) {
+                r60_logo_slot = (uint8_t)slot;
+                break;
+            }
+        }
+    }
+    if (r60_logo_slot != R60_LOGO_IDLE) r60_logo_palette_drain();
+}
+#endif
 R60CODE static void r60_cram_commit(void)
 {
     unsigned b;
+#ifdef R60_TEXT_BLANK
+    if (R60_POOLDIRTY) r60_logo_palette_queue();
+    unsigned deferred_pen = r60_logo_slot == R60_LOGO_IDLE ? 256u : R60_POOLBYTE(r60_logo_slot);
+#endif
     /* ONE PEN WAIT PER BANK. Outside vblank the 32X VDP only accepts CRAM while PEN is
      * asserted (FBCTL bit 13; VDP.sv:165 reads back {VBLK,HBLK,PEN,...}), and sixteen
      * words fit comfortably in one hblank window. Bounded, and the timeouts counted:
@@ -205,6 +253,9 @@ R60CODE static void r60_cram_commit(void)
             if (v == r60_cram_shadow[b * 16u + p] && (b | p)) continue;   /* entry 0 always:
                                           * the 68K's boot stages write it late (MDSTAGE,
                                           * md_main.c) and it must carry the through bit */
+#ifdef R60_TEXT_BLANK
+            if (b * 16u + p == deferred_pen) continue;
+#endif
             r60_cram_shadow[b * 16u + p] = v;
             r60_cm_stats[3]++;
             unsigned r  = (((v) & 0xFu) << 1) | ((v >> 12) & 1u);
@@ -246,6 +297,9 @@ R60CODE static void r60_cram_commit(void)
         for (s2 = 0; s2 < R60_POOLN; s2++) {
             unsigned e2 = R60_POOLBYTE(s2), b2 = e2 >> 4, p2 = e2 & 15u;
             uint16_t v = r60_cram_eff(b2, p2);   /* the slot's colour, or (HYB, pen 0) entry 0's with the through bit */
+#ifdef R60_TEXT_BLANK
+            if (e2 == deferred_pen) continue;
+#endif
             unsigned r, g, bl;
             if (v == r60_cram_shadow[e2]) continue;
             r60_cram_shadow[e2] = v;

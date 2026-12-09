@@ -23,7 +23,7 @@ typedef struct {
     const uint8_t *data, *assets;
     uint32_t bytes, fingerprint;
     uint32_t asset_bytes;
-    uint16_t records;
+    uint16_t records, version;
     uint8_t first;
     int16_t anchor_x, anchor_y;
 } r60_mc_pattern;
@@ -31,7 +31,7 @@ typedef struct {
 typedef struct {
     int16_t x, y, draw_x, draw_y;
     uint16_t zoom, pixels;
-    uint8_t height, palette;
+    uint8_t height, palette, codec;
     const uint8_t *packet;
     const uint8_t *metadata;
     uint32_t packet_bytes;
@@ -71,6 +71,46 @@ static inline int r60_mc_range(uint32_t offset, uint32_t size, uint32_t limit)
     return offset <= limit && size <= limit - offset;
 }
 
+/* MC1 v3 packets store four 4-bit pens per big-endian u16.  Each row keeps
+ * only its first/group counts; the width in the immutable packet header is the
+ * row bound.  Validation reconstructs the original raw byte count, so a bad
+ * descriptor or truncated asset is rejected before the live planner can use
+ * it. */
+static inline int r60_mc_packed_packet(const uint8_t *packet,
+                                       uint32_t raw_bytes,
+                                       unsigned *stored_words)
+{
+    uint32_t payload_bytes, at = 12u, end, decoded = 4u;
+    unsigned rows, width, row, stores = 0u;
+    if (stored_words) *stored_words = 0u;
+    if (!packet || packet[0] != 'N' || packet[1] != '4' ||
+        packet[2] != 'P' || packet[3] || !raw_bytes ||
+        !(payload_bytes = r60_mc_u32(packet + 4u)) ||
+        !(rows = r60_mc_u16(packet + 8u)) || rows > 224u ||
+        !(width = r60_mc_u16(packet + 10u)) || (width & 3u)) return 0;
+    end = 12u + payload_bytes;
+    for (row = 0; row < rows; row++) {
+        unsigned first, groups, group;
+        if (at + 2u > end) return 0;
+        first = packet[at++]; groups = packet[at++];
+        if (first + groups > width / 4u ||
+            groups > (end - at) / 2u) return 0;
+        decoded += 4u + groups * 4u;
+        for (group = 0; group < groups; group++) {
+            unsigned pens = r60_mc_u16(packet + at);
+            if ((pens & 0xF000u) == 0xF000u ||
+                (pens & 0x0F00u) == 0x0F00u ||
+                (pens & 0x00F0u) == 0x00F0u) return 0;
+            if ((pens & 0x000Fu) == 0x000Fu) return 0;
+            stores += !!pens;
+            at += 2u;
+        }
+    }
+    if (at != end || decoded != raw_bytes) return 0;
+    if (stored_words) *stored_words = stores;
+    return 1;
+}
+
 static inline int r60_mc_packet(const uint8_t *p, uint32_t at,
                                 uint32_t bytes, uint32_t limit)
 {
@@ -106,7 +146,7 @@ R60_MC_API int r60_mc_open(r60_mc_view *view, const void *blob,
         p[2] != '1' || p[3])
         return 0;
     version = r60_mc_u16(p + 4u);
-    if (version != 1u && version != 2u) return 0;
+    if (version != 1u && version != 2u && version != 3u) return 0;
     count = r60_mc_u16(p + 6u);
     view->target_key = r60_mc_u32(p + 8u);
     directory_at = r60_mc_u32(p + 12u);
@@ -119,7 +159,8 @@ R60_MC_API int r60_mc_open(r60_mc_view *view, const void *blob,
         !r60_mc_range(directory_at, (uint32_t)count * 12u, total) ||
         body_at > total ||
         (version == 1u && (asset_at || asset_bytes)) ||
-        (version == 2u && ((asset_at & 3u) || asset_at < body_at ||
+        ((version == 2u || version == 3u) &&
+                          ((asset_at & 3u) || asset_at < body_at ||
                            !asset_bytes ||
                            !r60_mc_range(asset_at, asset_bytes, total) ||
                            asset_at + asset_bytes != total)))
@@ -132,14 +173,17 @@ R60_MC_API int r60_mc_open(r60_mc_view *view, const void *blob,
         uint32_t size = r60_mc_u32(directory + 8u);
         uint32_t packet_floor;
         unsigned records, record;
-        if ((version == 2u && index && fingerprint < previous_fingerprint) ||
+        if (((version == 2u || version == 3u) && index &&
+             fingerprint < previous_fingerprint) ||
             (offset & 3u) || offset < previous || size < 16u ||
             !r60_mc_range(offset, size, total) ||
-            (version == 2u && offset + size > asset_at)) return 0;
+            ((version == 2u || version == 3u) &&
+             offset + size > asset_at)) return 0;
         previous_fingerprint = fingerprint;
         if (p[offset] != 'O' || p[offset + 1u] != 'P' ||
             p[offset + 2u] != '1' || p[offset + 3u] ||
-            r60_mc_u16(p + offset + 4u) != (version == 1u ? 4u : 5u))
+            r60_mc_u16(p + offset + 4u) !=
+                (version == 1u ? 4u : (version == 2u ? 5u : 6u)))
             return 0;
         records = r60_mc_u16(p + offset + 6u);
         if (!records || records >= 64u || r60_mc_u32(p + offset + 8u) != size ||
@@ -162,11 +206,18 @@ R60_MC_API int r60_mc_open(r60_mc_view *view, const void *blob,
                   (packet_at < packet_floor ||
                    !r60_mc_range(packet_at, packet_bytes, size) ||
                    !r60_mc_packet(p + offset, packet_at, packet_bytes, size))) ||
-                 (version == 2u &&
+                 ((version == 2u || version == 3u) &&
                   (packet_at < asset_at ||
-                   !r60_mc_range(packet_at, packet_bytes, total) ||
-                   packet_at + packet_bytes > asset_at + asset_bytes ||
-                   !r60_mc_packet(p, packet_at, packet_bytes, total)))))
+                   (version == 2u &&
+                    (!r60_mc_range(packet_at, packet_bytes, total) ||
+                     packet_at + packet_bytes > asset_at + asset_bytes ||
+                     !r60_mc_packet(p, packet_at, packet_bytes, total))) ||
+                   (version == 3u &&
+                    (!r60_mc_range(packet_at, 12u, total) ||
+                     r60_mc_u32(p + packet_at + 4u) >
+                        total - packet_at - 12u ||
+                     !r60_mc_packed_packet(
+                         p + packet_at, packet_bytes, 0)))))))
                 return 0;
             if (version == 1u && packet_bytes)
                 packet_floor = (packet_at + packet_bytes + 3u) & ~3u;
@@ -174,7 +225,7 @@ R60_MC_API int r60_mc_open(r60_mc_view *view, const void *blob,
                 (version == 1u &&
                  (metadata_at < packet_floor ||
                   !r60_mc_range(metadata_at, metadata_bytes, size))) ||
-                (version == 2u &&
+                ((version == 2u || version == 3u) &&
                  (metadata_at < asset_at ||
                   !r60_mc_range(metadata_at, metadata_bytes, total) ||
                   metadata_at + metadata_bytes > asset_at + asset_bytes)) ||
@@ -196,8 +247,8 @@ R60_MC_API int r60_mc_open(r60_mc_view *view, const void *blob,
     view->patterns = (uint16_t)count;
     view->directory_offset = directory_at;
     view->body_offset = body_at;
-    view->asset_offset = version == 2u ? asset_at : 0u;
-    view->asset_bytes = version == 2u ? asset_bytes : total;
+    view->asset_offset = version >= 2u ? asset_at : 0u;
+    view->asset_bytes = version >= 2u ? asset_bytes : total;
     view->version = (uint16_t)version;
     return 1;
 }
@@ -251,7 +302,7 @@ R60_MC_API int r60_mc_admit(const r60_mc_view *view,
         }
     }
     end = view->patterns;
-    if (view->version == 2u) {
+    if (view->version >= 2u) {
         unsigned lo = 0u, hi = end;
         while (lo < hi) {
             unsigned mid = lo + (hi - lo) / 2u;
@@ -267,7 +318,7 @@ R60_MC_API int r60_mc_admit(const r60_mc_view *view,
         uint32_t offset, size;
         unsigned record;
         if (r60_mc_u32(directory) != fingerprint) {
-            if (view->version == 2u) break;
+            if (view->version >= 2u) break;
             continue;
         }
         offset = r60_mc_u32(directory + 4u);
@@ -287,11 +338,12 @@ R60_MC_API int r60_mc_admit(const r60_mc_view *view,
         }
         if (record == number) {
             pattern->data = view->data + offset;
-            pattern->assets = view->version == 2u ? view->data : pattern->data;
+            pattern->assets = view->version >= 2u ? view->data : pattern->data;
             pattern->bytes = size;
-            pattern->asset_bytes = view->version == 2u ? view->bytes : size;
+            pattern->asset_bytes = view->version >= 2u ? view->bytes : size;
             pattern->fingerprint = fingerprint;
             pattern->records = (uint16_t)number;
+            pattern->version = view->version;
             pattern->first = (uint8_t)first;
             pattern->anchor_x = (int16_t)anchor_x;
             pattern->anchor_y = (int16_t)anchor_y;
@@ -314,6 +366,7 @@ R60_MC_API int r60_mc_pattern_record(const r60_mc_pattern *pattern,
     record->zoom = r60_mc_u16(d + 4u);
     record->height = d[6];
     record->palette = d[7];
+    record->codec = (uint8_t)(pattern->version == 3u);
     record->draw_x = (int16_t)r60_mc_u16(d + 8u);
     record->draw_y = (int16_t)r60_mc_u16(d + 10u);
     packet_at = r60_mc_u32(d + 12u);
@@ -414,11 +467,18 @@ R60_MC_API int r60_mc_packet_preflight(const r60_mc_record *record,
     if ((x & 3u) || x < canvas_left || x >= limit || y >= screen_height ||
         record->packet_bytes < 4u)
         return 0;
-    rows = r60_mc_u16(record->packet);
-    width = r60_mc_u16(record->packet + 2u);
+    rows = r60_mc_u16(record->packet + (record->codec ? 8u : 0u));
+    width = r60_mc_u16(record->packet + (record->codec ? 10u : 2u));
     if (!rows || !width || (width & 3u) || rows > screen_height - y ||
         width > limit - x)
         return 0;
+    if (record->codec) {
+        if (!r60_mc_packed_packet(
+                record->packet, record->packet_bytes, &stores))
+            return 0;
+        if (stored_words) *stored_words = stores;
+        return 1;
+    }
     cursor = 4u;
     for (row = 0; row < rows; row++) {
         unsigned first, groups, extent, group;
@@ -456,8 +516,8 @@ R60_MC_API int r60_mc_packet_placement_ready(
     x = (int)canvas_left + record->x + record->draw_x;
     y = record->y + record->draw_y;
     limit = canvas_left + canvas_width;
-    rows = r60_mc_u16(record->packet);
-    width = r60_mc_u16(record->packet + 2u);
+    rows = r60_mc_u16(record->packet + (record->codec ? 8u : 0u));
+    width = r60_mc_u16(record->packet + (record->codec ? 10u : 2u));
     if (x < (int)canvas_left || x >= (int)limit || y < 0 ||
         (x & 3) || !rows || !width || (width & 3u) ||
         (unsigned)y >= screen_height || rows > screen_height - (unsigned)y ||
@@ -514,6 +574,47 @@ R60_MC_API int r60_mc_draw_packet_ready(const r60_mc_record *record,
     return 1;
 }
 
+/* Expand one packed four-pen group directly into each framebuffer word. */
+R60_MC_API int r60_mc_draw_packet_packed_ready(
+    const r60_mc_record *record, unsigned canvas_left,
+    unsigned palette_base, volatile uint32_t *framebuffer,
+    unsigned stride_words, unsigned *stored_words)
+{
+    const uint8_t *source;
+    unsigned rows, row, x, y, stores = 0u;
+    if (!record || !record->codec || !record->packet || !framebuffer ||
+        !stride_words || palette_base > 0xF0u || (palette_base & 0x0Fu))
+        goto fail;
+    rows = r60_mc_u16(record->packet + 8u);
+    source = record->packet + 12u;
+    x = canvas_left + (unsigned)record->x + (int)record->draw_x;
+    y = (unsigned)record->y + (int)record->draw_y;
+    for (row = 0; row < rows; row++) {
+        unsigned first = *source++, groups = *source++, group;
+        for (group = 0; group < groups; group++) {
+            unsigned pens = r60_mc_u16(source);
+            uint32_t value;
+            source += 2u;
+            value = ((uint32_t)(pens & 0xF000u) << 12) |
+                    ((uint32_t)(pens & 0x0F00u) << 8) |
+                    ((uint32_t)(pens & 0x00F0u) << 4) |
+                    (pens & 0x000Fu);
+            if (value) {
+                uint32_t opaque = (value + 0x0F0F0F0Fu) & 0x10101010u;
+                value |= opaque * (palette_base >> 4);
+                framebuffer[(y + row) * stride_words + x / 4u +
+                            first + group] = value;
+                stores++;
+            }
+        }
+    }
+    if (stored_words) *stored_words = stores;
+    return 1;
+fail:
+    if (stored_words) *stored_words = 0u;
+    return 0;
+}
+
 /* Safe public application: validate the complete packet before its first
  * store.  The packet stores logical pens and palette bits are added only to
  * opaque bytes, exactly like the established baked-row copier. */
@@ -532,6 +633,10 @@ R60_MC_API int r60_mc_draw_packet(const r60_mc_record *record,
                                  screen_height, &stores) ||
         stride_words < (canvas_width + 3u) / 4u)
         goto fail;
+    if (record->codec)
+        return r60_mc_draw_packet_packed_ready(
+            record, canvas_left, palette_base, framebuffer, stride_words,
+            stored_words);
     return r60_mc_draw_packet_ready(record, canvas_left, palette_base,
                                     framebuffer, stride_words, stored_words);
 fail:

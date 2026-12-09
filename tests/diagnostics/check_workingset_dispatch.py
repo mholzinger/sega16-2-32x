@@ -8,18 +8,19 @@ or cross-core memory-order claim.
 from pathlib import Path
 import subprocess
 import tempfile
+import sys; sys.path.insert(0, str(__import__('pathlib').Path(__file__).parent)); from srctext import expanded
 
 ROOT = Path(__file__).resolve().parents[2]
-source = (ROOT/'sh_src/r60/r60_main.c').read_text()
+source = expanded(ROOT/'sh_src/r60/r60_main.c')
 slave = source[source.index('R60CODE void s_main(void)'):]
 binding = 'r60_ws_active = R60_PAGE_CURRENT == R60_WS_PAGE;'
-assert slave.index('r60_ws_claim(') < slave.index('R60_PAGE_SLAVE();') < slave.index(binding)
+assert slave.index('r60_ws_claim_latest(') < slave.index('R60_PAGE_SLAVE();') < slave.index(binding)
 assert slave.index('frontend_slave_pause();continue;') < slave.index(binding)
 start = slave.index('                    uint16_t t0_ = r60_frt();')
 end = slave.index('                    else r60_bk_stat[5] +=', start)
 end = slave.index('\n', end)
 dispatch = slave[start:end]
-start = slave.index('#ifdef R60_PRIO\n                /* the box punch', end)
+start = slave.index('                /* the box punch', end)   # its R60_PRIO guard is resolved
 end = slave.index('                drew++;', start) + len('                drew++;')
 metadata = slave[start:end]
 
@@ -81,9 +82,11 @@ static unsigned punch(const uint16_t *box){prio_ymin=box[2];prio_ymax=box[3];ret
 #define R60_PUNCH(box) punch(box)
 static void r60_text_touched(const uint16_t *box){state.touched+=box[1]-box[0];}
 '''
+# The metadata fragment closes the `{ unsigned span0 = ...` block the source opens above the
+# dispatch; the harness opens it. R60_WORKSET is resolved in the source now, so there is
+# no second variant to diff against: the rule is asserted per case in main.
 functions = '\nstatic unsigned bind_pass(void){unsigned r60_ws_active;'+binding+'return r60_ws_active;}\n'
-functions += '#define R60_WORKSET\nstatic void current(const volatile uint16_t *e,unsigned bkp,unsigned i,unsigned r60_ws_active){\n'+dispatch+'\n'+metadata+'\n}\n'
-functions += '#undef R60_WORKSET\nstatic void previous(const volatile uint16_t *e,unsigned bkp,unsigned i,unsigned r60_ws_active){\n'+dispatch+'\n'+metadata+'\n}\n'
+functions += '#define R60_WORKSET\nstatic void current(const volatile uint16_t *e,unsigned bkp,unsigned i,unsigned r60_ws_active){\n'+dispatch+'\n{\n'+metadata+'\n}\n'
 main = r'''
 int main(void){
  unsigned cases=0;
@@ -92,12 +95,13 @@ int main(void){
   volatile uint16_t e[8]={0};e[3]=(uint16_t)(zoom+hit+1u);e[5]=(uint16_t)zoom;
   physical_page=page;fixture_hit=hit;page_reads=0;
   unsigned active=bind_pass();assert(page_reads==1);
-  memset(&state,0,sizeof state);clock_tick=bk_calls=raw_calls=0;
-  previous(e,bank,13,active);State expected=state;
-  unsigned expected_raw=raw_calls;assert(bk_calls==1);
+  /* The no-working-set dispatch this used to diff against is compiled out of the source.
+   * The rule is stated here instead: a scaled record off the atlas page goes straight to
+   * the plotter; otherwise the bake is tried once and the plotter draws only its misses. */
+  unsigned raw_only=(page!=7u&&zoom);
+  unsigned expected_raw=(raw_only||!hit)?1u:0u;
   memset(&state,0,sizeof state);clock_tick=bk_calls=raw_calls=0;
   current(e,bank,13,active);
-  assert(!memcmp(&state,&expected,sizeof state));
   assert(raw_calls==expected_raw);
   assert(bk_calls==((page!=7u&&zoom)?0u:1u));
   assert(page_reads==1); /* No per-sprite committed-page reads. */

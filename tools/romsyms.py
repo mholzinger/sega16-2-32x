@@ -15,13 +15,15 @@ Resolution, first match wins:
   2. <rom>.lst without an elf      (older save_build.sh pairs): trusted, they were copied as a pair
   3. s16.lst with s16.elf beside the rom: the elf must match the rom
 Anything else exits with the reason. "Match" = every allocated ELF section equals the rom at its
-load address (the rom offset), the build stamp excluded: a matching build differs in 0 bytes, ctl1 against belt1's elf in 1.2 MB.
+load address (the rom offset), with only the post-link ROM-end field and build
+stamp excluded: a matching build differs nowhere else.
 """
 import os, struct, sys
 
 _cache = {}
 
 STAMP = 48    # tools/build_id.py writes the build stamp over the rom's last 48 bytes, after the link
+ROM_END_HEADER = (0x1A4, 0x1A8)  # tools/rom_header.py patches this after the link
 
 def elf_matches(rom_bytes, elf):
     """Every allocated section's bytes equal the rom at the section's load address.
@@ -47,7 +49,23 @@ def elf_matches(rom_bytes, elf):
             if soff <= off and off + size <= soff + fsz:
                 lo = pa + (off - soff)
                 n = max(0, min(size, end - lo))                    # the stamp is not the link's
-                if rom_bytes[lo:lo + n] != e[off:off + n]: return False
+                actual = rom_bytes[lo:lo + n]
+                expected = e[off:off + n]
+                if actual != expected:
+                    # The final ROM length is not known until objcopy has
+                    # materialized every paged section.  rom_header.py then
+                    # updates only the inclusive-end field.  Mask precisely
+                    # those four post-link bytes; every other allocated byte
+                    # must still prove the ELF belongs to this ROM.
+                    left = max(lo, ROM_END_HEADER[0])
+                    right = min(lo + n, ROM_END_HEADER[1])
+                    if left >= right:
+                        return False
+                    a = bytearray(actual)
+                    x = left - lo
+                    a[x:x + right - left] = expected[x:x + right - left]
+                    if bytes(a) != expected:
+                        return False
                 seen = True
                 break
     return seen

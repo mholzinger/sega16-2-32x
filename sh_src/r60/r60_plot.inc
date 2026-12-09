@@ -74,11 +74,19 @@ static __attribute__((noinline)) const uint8_t *r60_prio_mask_cold(unsigned code
     if (!r60_prio_init) { unsigned k; for (k = 0; k < R60_PRIO_ENTRIES; k++) PRIO_TAG[k] = 0xFFFFu; r60_prio_init = 1; }
     if (PRIO_TAG[i] != code) {
         r60_prio_miss[1]++;
-        const uint8_t *a = game_tiles + code * 64u;
+        const uint8_t *a = r60_tile_pixels(code);
         unsigned py;
         for (py = 0; py < 8u; py++) {
-            const uint8_t *r = a + py * 8u;
             unsigned b = 0;
+#ifdef R60_TILES4
+            uint32_t tr = r60_tile_row(code, py);
+            unsigned x;
+            (void)a;
+            for (x = 0; x < 8u; x++) if (tr & (0x70000000u >> (4u * x))) b |= 0x80u >> x;
+            m[py] = (uint8_t)b;
+            continue;
+#endif
+            const uint8_t *r = a + py * 8u;
             if (r[0] & 7u) b |= 0x80u; if (r[1] & 7u) b |= 0x40u; if (r[2] & 7u) b |= 0x20u; if (r[3] & 7u) b |= 0x10u;
             if (r[4] & 7u) b |= 0x08u; if (r[5] & 7u) b |= 0x04u; if (r[6] & 7u) b |= 0x02u; if (r[7] & 7u) b |= 0x01u;
             m[py] = (uint8_t)b;

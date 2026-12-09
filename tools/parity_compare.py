@@ -967,9 +967,12 @@ def kinds_per_level(M):
 
 
 def range_census(M):
-    """{(level, range name): {handler: [samples, first frame]}} over in-play census rows,
-    excluding rows at or after a hang (the frozen table would count as thousands of
-    samples)."""
+    """{(level, range): {handler: [rows, first frame, distinct frames]}}.
+
+    Keep row count for density: five simultaneous trail records really are five live
+    objects.  Keep the frame set separately for persistence: two simultaneous records
+    in one 60-frame census are not two observations in time.
+    """
     out = {}
     hang = M.get('hang')
     for f, s, stt, h in M['cs']:
@@ -980,8 +983,9 @@ def range_census(M):
             if lo <= s <= hi:
                 if name == '16-39' and not live_enemy(stt):
                     break
-                e = out.setdefault((r['level'], name), {}).setdefault(h, [0, f])
+                e = out.setdefault((r['level'], name), {}).setdefault(h, [0, f, set()])
                 e[0] += 1
+                e[2].add(f)
                 break
     return out
 
@@ -1021,8 +1025,9 @@ def section_kinds(A, P, min_samples, out, fails):
     levels_a = {r['level'] for r in A['tl'] if in_play(r)}
     msp = max_scroll(P)
     na, np_ = census_samples(A), census_samples(P)
-    out.append('Samples are census rows (every 60 frames, in play, before any hang). A handler the arcade holds '
-               'for %d or more samples and the port never is a FAIL, unless the arcade first saw it at a scroll '
+    out.append('Counts are live census rows (every 60 frames, in play, before any hang). An absent handler is a '
+               'FAIL only when the arcade sees it in %d or more distinct census frames; simultaneous objects in '
+               'one frame show concurrency, not persistence. The exception is a handler first seen at a scroll '
                '(0xFFF132) beyond the furthest the port reached in that level: those are BEYOND PORT PROGRESS, '
                'downstream of whatever stopped the walk, and are listed, not failed. A handler SUSTAINED on the '
                'arcade (density, samples per sample frame, of 0.1 or more) that the port holds at under a tenth '
@@ -1045,7 +1050,7 @@ def section_kinds(A, P, min_samples, out, fails):
             aonly = {h: v for h, v in aonly.items() if h not in beyond}
             ponly = {h: v for h, v in p.items() if h not in a}
             thin = {h: v for h, v in a.items() if h in p and v[0] / da >= 0.1 and p[h][0] / dp < v[0] / da / 10}
-            strong = [h for h, v in aonly.items() if v[0] >= min_samples]
+            strong = [h for h, v in aonly.items() if len(v[2]) >= min_samples]
             if lv not in levels_p:
                 v = 'FAIL (port never reached level %d)' % (lv + 1)
             elif strong or thin:
@@ -1284,7 +1289,8 @@ def main():
     ap.add_argument('--tape', default=None, help='the input tape (default: mame.log TAPE line, else tools/inputs/level1_full.csv)')
     ap.add_argument('--lag-slack', type=int, default=3, help='port active-frame lag may exceed the arcade\'s by this')
     ap.add_argument('--hang-frames', type=int, default=300, help='in-play frames with a frozen tick that count as a hang')
-    ap.add_argument('--kind-min-samples', type=int, default=2, help='arcade census samples a handler needs to FAIL when absent on the port')
+    ap.add_argument('--kind-min-samples', type=int, default=2,
+                    help='distinct arcade census frames a handler needs to FAIL when absent on the port')
     ap.add_argument('--ev-slack', type=int, default=8, help='frames between a milestone and the ev dump used for it')
     ap.add_argument('--shot-slack', type=int, default=8, help='frames between a milestone and the screenshot used for it')
     ap.add_argument('--parity-collapse', type=int, default=0,
