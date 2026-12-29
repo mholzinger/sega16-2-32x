@@ -37,7 +37,32 @@
 _sprite_workset_page:
 .ifdef R60_WORKSET_CODE
 		! The sole linker page output owns the reserved code and final64-byte guard.
+		.ifdef FLAT_CABINET
+		! One fixed music copy, the unmodified cabinet and the compositor.
+		.incbin "sound.bin"
+		.if (. - _sprite_workset_page) > LAUNCHER_BASE
+		.error "game music overlaps the fixed launcher"
+		.endif
+		.space LAUNCHER_BASE - (. - _sprite_workset_page),0xFF
+		.global _flat_cabinet, _flat_cabinet_end
+_flat_cabinet:
+		.incbin "launcher_page.bin"
+_flat_cabinet_end:
+		.if (. - _sprite_workset_page) > 0x7A600
+		.error "fixed cabinet overlaps sprite window 5"
+		.endif
+		.space 0x7A600 - (. - _sprite_workset_page),0xFF
+		.global _artbake_win5
+_artbake_win5:
+		.incbin "artbake_5.bin"
+		.space (0x80000-64-R60_WORKSET_CODE) - (. - _sprite_workset_page),0xFF
+		.section .artbake6,"a"
+		.incbin "artbake_6.bin"
+		.section .fixedsprites,"a"
+		.incbin "r60_workingset.bin"
+		.else
 		.incbin "r60_workingset.bin",0,(0x80000-64-R60_WORKSET_CODE)
+		.endif
 .else
 		.incbin "r60_workingset.bin"
 .endif
@@ -127,6 +152,7 @@ _sprite_workset_phase2_code:
 		.global _r60_workset_phase2_page_number
 		.set _r60_workset_phase2_page_number,R60_WORKSET_PHASE2_PAGE
 .endif
+.ifndef CART_FLAT
 .ifdef LAUNCHER
 		! THE LAUNCHER'S PAGE (LAUNCHER=1, tools/launcher_page.py): the page after the last
 		! game page, wherever the game's layout ends. Its number is derived from this label
@@ -150,4 +176,5 @@ _launcher_page_blob:
 		.space	LAUNCHER_BASE - (. - _launcher_page_blob), 0xFF
 		.incbin "launcher_page.bin"
 		.balign	0x80000, 0xFF
+.endif
 .endif

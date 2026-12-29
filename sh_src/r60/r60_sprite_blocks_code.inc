@@ -11,6 +11,11 @@
 #if R60_WORKSET_CODE_FIXED != 1
 #error "fixed compositor mode must be1"
 #endif
+#elif defined(CART_FLAT) && defined(LAUNCHER)
+/* Only the data moved. The linker still checks the fixed code slot. */
+#if SPRITE_WORKSET_PAGE_ADDRESS != 0x021EA000u || SPRITE_WORKSET_PAGE_BYTES != 0x4A000u || SPRITE_WORKSET_MUSIC_BYTES != 0 || R60_WORKSET_CODE != 4096
+#error "flat launcher sprite data does not match fixed ROM layout"
+#endif
 #else
 #if SPRITE_WORKSET_PAGE_BYTES != 0x80000u || SPRITE_WORKSET_GUARD_BYTES != 64u || SPRITE_WORKSET_CODE_CAPACITY_BYTES != R60_WORKSET_CODE || SPRITE_WORKSET_CODE_OFFSET != 0x80000u-64u-R60_WORKSET_CODE || SPRITE_WORKSET_CODE_ADDRESS != 0x02400000u-64u-R60_WORKSET_CODE
 #error "page compositor metadata does not match linker reservation"

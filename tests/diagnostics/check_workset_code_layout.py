@@ -146,6 +146,38 @@ with tempfile.TemporaryDirectory(prefix='workset-code-') as directory:
                  '-o', str(path)], error=error)
         return path
 
+    # Fixed cabinet and music share the slot with the compositor. Exercise
+    # the real assembler and linker with synthetic payloads and no game data.
+    flat = tmp/'flat-launcher.ld'
+    gen = [sys.executable, str(ROOT/'tools/gen_ld_ssf.py'), str(base), str(flat),
+           '--flat', '--launcher']
+    command([*gen, '--workset-code=8192'], error='flat launcher requires')
+    command([*gen, '--workset-code=4096'])
+    fixed_pages = tmp/'flat-pages.o'
+    asm = [AS, '--isa=sh2', '-big']
+    for flag in ('CART_FLAT=1', 'LAUNCHER=1', 'FLAT_CABINET=1', 'LAUNCHER_BASE=0x3A620',
+                 'R60_WORKSET=1', 'R60_WORKSET_CODE=4096'):
+        asm.extend(['--defsym', flag])
+    asm.extend([str(ROOT/'sh_src/pages_data.s'), '-o', str(fixed_pages)])
+    for name, size, marker in [('sound', 239027, b'M'), ('launcher_page', 261956, b'L'),
+                               ('artbake_5', 0x49c0, b'A'), ('artbake_6', 0x6000, b'B'),
+                               ('r60_workingset', 0x4a000, b'S')]:
+        (tmp/(name+'.bin')).write_bytes(marker*size)
+    command(asm, cwd=tmp)
+    layout = sections(link(object_(4), script=flat, pages=fixed_pages))
+    assert '.pages' not in layout or not layout['.pages'][1]
+    assert layout['.fixedsprites'][0][3] == 0x021ea000
+    assert layout['.fixedsprites'][1] == b'S'*0x4a000
+    assert layout['.artbake6'][1] == b'B'*0x6000
+    slot = layout['.spriteworkset'][1]
+    assert len(slot) == 0x80000 and slot[:239027] == b'M'*239027
+    assert slot[0x3a620:0x7a564] == b'L'*261956
+    assert slot[0x7a600:0x7efc0] == b'A'*0x49c0
+    assert slot[0x7efc0:0x7efc4] == b'1111' and slot[-64:] == b'\xff'*64
+    (tmp/'launcher_page.bin').write_bytes(b'L'*(0x7a600-0x3a620+1))
+    command(asm, cwd=tmp, error='fixed cabinet overlaps')
+    (tmp/'r60_workingset.bin').write_bytes(page)
+
     for size in (4, 8192):
         obj = object_(size)
         checker.inspect(obj)

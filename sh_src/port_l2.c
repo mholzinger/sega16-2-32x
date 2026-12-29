@@ -1656,6 +1656,28 @@ PORTCODE void port_play_tick(void)
            ) w[0x006B] = (unsigned char)(PORT_FORM);
     }
 #endif
+#ifdef PORT_SPRITE_REPLAY
+#if !defined(GAME_ALTBEAST) || !defined(PORT_TAPEPAD) || !defined(PORT_GODMODE) || !defined(PORT_FORM)
+#error "PORTSPRITEREPLAY requires the assisted Altered Beast gameplay tape"
+#endif
+    /* The fixed input tape can leave an enemy behind the camera. Release
+     * those scroll locks so each test reaches the same zombie and boss
+     * poses. This is diagnostic gameplay, never a player build. */
+    {
+        volatile unsigned char *w = (volatile unsigned char *)WRAM_BASE;
+        if ((w[0x3028] & 1u) && w[0x3152] && w[0x3154]) {
+            for (unsigned slot = 16u; slot < 40u; slot++) {
+                unsigned offset = slot * 0x80u;
+                if (w[offset] & 0x80u) {
+                    w[offset] = 0;
+                    w[offset + 1u] = 0;
+                }
+            }
+            w[0x3154] = 0;
+            w[0x315D] = 0;
+        }
+    }
+#endif
     {
         /* WHAT THE TICK COSTS THE RENDERER. The master IS the renderer, and this
          * call sits in its frame body, so a port frame that overruns is not a slow

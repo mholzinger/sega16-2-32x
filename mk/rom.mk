@@ -278,8 +278,8 @@ sh_src/r60_workingset.bin: tools/bake_sprite_workingset.py tools/bake_art.py too
 		--global-chunk 0x02298000:sh_src/artbake_3.bin \
 		$(WORKSET_GLOBAL_EXTRA) \
 		--sprites sh_src/sprites.bin --unscaled-manifest $(R60_WORKSET_POSES_EFFECTIVE) \
-		--zoom-atlas $(R60WORKSETATLAS) --music $(WORKSET_MUSIC) \
-		$(R60_CODE_BAKE_ARGS) $(R60_WORKSET_RUN_ARG) $(R60_MACRO_BAKE_ARG) \
+		--zoom-atlas $(R60WORKSETATLAS) \
+		$(if $(FLAT_CABINET),--no-music --page-address 0x021EA000 --page-bytes 0x4A000,--music $(WORKSET_MUSIC) $(R60_CODE_BAKE_ARGS)) $(R60_WORKSET_RUN_ARG) $(R60_MACRO_BAKE_ARG) \
 		--out $@ --metadata sh_src/r60_workingset.json --header sh_src/r60_workingset_data.h
 sh_src/r60_workingset_data.h sh_src/r60_workingset.json: sh_src/r60_workingset.bin
 	@:

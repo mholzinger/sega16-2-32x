@@ -316,3 +316,40 @@ goldnaxe-oracle-check:
 	rm -rf build/goldnaxe-oracle
 	python3 tests/goldnaxe/oracle.py build build/goldnaxe-oracle
 	python3 tests/goldnaxe/oracle.py check tests/goldnaxe/arcade build/goldnaxe-oracle
+
+# Assisted replay only. Keep the fixture and all its objects out of build/port.
+SPRITE_REPLAY_ARCADE ?= build/decomp/parity/arcade_level1_full
+SPRITE_REPLAY_PACK ?= $(LINE_INPUTS)/neff-packed.mc1
+SPRITE_REPLAY_DIR = build/sprite-replay-port
+SPRITE_REPLAY_FLAGS = CARTFLAT=1 R60CUTFLIP=1 R60WRAMPLANES=1 R60TEXTBLANK=1 \
+    R60BAREPACK=1 R60MACROPACKETS=$(abspath $(SPRITE_REPLAY_PACK)) R60IDLESPINS=96 \
+    R60ZBPROOFS=1 R60WRAMDMA=1 LAUNCHER=1 LAUNCHER_PAYLOAD=$(abspath $(LINE_LAUNCHER)) \
+    PORTGODMODE=1 PORTFORM=3 PORTFORMTICK=120 PORTSPRITEREPLAY=1 \
+    PORTTAPEPAD=$(abspath tools/inputs/level1_full.csv) PORTTAPEARCADE=$(abspath $(SPRITE_REPLAY_ARCADE))
+.PHONY: sprite-replay-rom check-sprite-replay check-sprite-unit
+check-sprite-unit:
+	python3 -B tests/diagnostics/check_sprite_replay.py
+	python3 -B tests/diagnostics/check_sprite_recheck.py
+	python3 -B tests/diagnostics/check_hold_packet.py
+	python3 -B tests/diagnostics/check_sprite_pixels.py
+	python3 -B tests/diagnostics/check_sprite_macro.py
+
+sprite-replay-rom: LINE_COMPAT = 1
+sprite-replay-rom:
+	@test "$(GAME)" = altbeast || { echo "sprite replay requires GAME=altbeast"; exit 2; }
+	@for file in "$(SPRITE_REPLAY_ARCADE)/timeline.csv" "$(SPRITE_REPLAY_PACK)" "$(LINE_LAUNCHER)" "$(LINE_ATLAS)"; do \
+	    test -s "$$file" || { echo "sprite replay missing $$file (see docs/performance/SPRITE-REPLAY.md)"; exit 2; }; done
+	@# Use the prepared player banks and tables. The diagnostic shadow
+	@# has no sound capture corpus from which to regenerate them.
+	@grep -Fqx 'sndtest/md/render_music_psg.h compact' sh_src/sound.bin.src || { echo "prepare compact player audio first"; exit 2; }
+	@mkdir -p $(SPRITE_REPLAY_DIR)/sh_src $(SPRITE_REPLAY_DIR)/md_src
+	@set -e; for file in sh_src/sound.bin md_src/sound_tab.h sh_src/speech.bin sh_src/speech_tab.h sh_src/sfx.bin sh_src/sfx_tab.h; do \
+	    test -s "$$file" || { echo "missing prepared $$file"; exit 2; }; \
+	    cp "$$file" "$(SPRITE_REPLAY_DIR)/$$file"; done
+	$(MAKE) port PORT_DIR=$(SPRITE_REPLAY_DIR) PORT_NAME=sprite-replay \
+	    PORT_EXTRA="$(CANDIDATE_FLAGS) $(CANDIDATE_LINE) $(SPRITE_REPLAY_FLAGS)"
+
+check-sprite-replay: check-sprite-unit sprite-replay-rom
+	python3 -B tests/diagnostics/check_workingset_runtime.py "$(LINE_ATLAS)"
+	python3 tools/sprite_replay.py $(SPRITE_REPLAY_DIR)/rom/sprite-replay.32x \
+	    $(if $(ARES),--ares "$(ARES)") $(if $(SPRITE_REPLAY_REFERENCE),--reference "$(SPRITE_REPLAY_REFERENCE)")

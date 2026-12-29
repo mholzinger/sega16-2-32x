@@ -351,8 +351,8 @@ ifdef CARTFLAT
 ifneq ($(CARTFLAT):$(CARTMB),1:4)
 $(error CARTFLAT requires CARTFLAT=1 and CARTMB=4)
 endif
-ifneq ($(strip $(CARTSSF)$(LAUNCHER)$(R60BAKEPAGES)$(R60SOUNDPAGES)$(R60MACROPACKETS2)),)
-$(error CARTFLAT conflicts with banked assets and the launcher)
+ifneq ($(strip $(CARTSSF)$(R60BAKEPAGES)$(R60SOUNDPAGES)$(R60MACROPACKETS2)),)
+$(error CARTFLAT conflicts with banked assets)
 endif
 $(foreach f,R60SOUND R60TILEDEDUP R60WORKSETCODE,$(if $($(f)),,$(error CARTFLAT requires $(f))))
 LDSCRIPT = sh_src/mars4flat.ld
@@ -573,12 +573,28 @@ ARTBAKE_EXTRA_BINS = sh_src/artbake_4.bin
 WORKSET_GLOBAL_EXTRA = --global-chunk 0x021E7000:sh_src/artbake_4.bin
 endif
 # `LAUNCHER=1 LAUNCHER_PAYLOAD=<file>` = THE LAUNCHER'S PAGE (2026-11-13): one 512 KB page
-# linked after the last game page (sh_src/pages_data.s), holding the payload wrapped by
+# after the last game page, or inside fixed slot 7 on the flat cart. Wrapped by
 # tools/launcher_page.py. Both SH-2s sum it through slot 7 at boot and the game's page comes
 # back before the first tick (sh_src/r60/r60_launcher.c). The payload is Sega-derived
 # (the intro's art), so it is an untracked input named on the command line.
 ifdef LAUNCHER
+ifdef CARTFLAT
+# Keep the music and cabinet at their linked addresses in the last 512 KiB.
+# The fixed sprite data occupies the tail of the tile-dedup window instead.
+$(foreach f,R60WORKSET R60BAKEART R60WRAMDMA,$(if $(filter 1,$($(f))),,$(error flat launcher requires $(f)=1)))
+ifneq ($(R60WORKSETCODE),4096)
+$(error flat launcher requires R60WORKSETCODE=4096)
+endif
+ARTBAKE_WIN0 = 0x021EA000:0x8000
+# Reuse both gaps around the fixed images for additional decoded frames.
+ARTBAKE_CHUNK4 = ,0x021E7000:0x3000,0x023FA600:0x49C0,0x021E1000:0x6000
+ARTBAKE_EXTRA_BINS += sh_src/artbake_5.bin sh_src/artbake_6.bin
+WORKSET_GLOBAL_EXTRA += --global-chunk 0x023FA600:sh_src/artbake_5.bin --global-chunk 0x021E1000:sh_src/artbake_6.bin
+SHASFLAGS += --defsym FLAT_CABINET=1
+FLAT_CABINET = 1
+else
 $(foreach f,CARTSSF R60SOUND,$(if $($(f)),,$(error LAUNCHER requires $(f)=1)))
+endif
 $(if $(LAUNCHER_PAYLOAD),,$(error LAUNCHER=1 needs LAUNCHER_PAYLOAD=<file>))
 # where the launcher starts in its page, after the music data every slot-7 page begins with;
 # introlab/sh/port.ld links the program for this address (tools/launcher_page.py checks it)

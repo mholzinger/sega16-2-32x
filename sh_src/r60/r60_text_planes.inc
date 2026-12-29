@@ -388,10 +388,21 @@ R60CODE static void r60_planes_prepare(void)
         const volatile uint32_t *src = (const volatile uint32_t *)R60_STAGE_DIRECT;
         R60_BUILDING = 1;
         if (R60_FMDOWN || R60_FMSOON || !R60_FM_IS_UP) { R60_BUILDING = 0; return; }
+#ifdef R60_WRAM_PLANES
+        /* A direct hold packet carries the tile art for BOTH planes. PKTDONE
+         * only means the slave published it. Until the 68000 has cleared both
+         * markers, replacing A (including the odd-bank stub) can lose the art
+         * while the name-table shadow already refers to its slots. Keep this
+         * complete staged packet for the next FM window. */
+        if (R60_PKT_A_U[0] == 0xB6B6u || R60_PKT_B_U[0] == 0xB6B6u) {
+            R60_BUILDING = 0;
+            return;
+        }
+#endif
         if (n > R60_PKTA_CAP_STAGE / 2u + 8u) n = R60_PKTA_CAP_STAGE / 2u + 8u;
         for (i = 0; i < n; i++) d[i] = src[i];
         R60_PKTA_LEN[r60_stage_nxt & 1u] = r60_stage_words | R60_PKTA_DIRECT;
-        if (r60_stage_nxt & 1u) {                /* the odd packet sits at 0x11800: a stub at 0x17000 points the 68K there */
+        if (r60_stage_nxt & 1u) {                /* the odd packet sits at 0x11E00: a stub at 0x17000 points the 68K there */
             volatile uint16_t *st = R60_PKT_A_DW, *sa2 = (volatile uint16_t *)d;
             st[1] = (uint16_t)(sa2[1] | 0x0800u); st[2] = sa2[2]; st[3] = sa2[3]; st[4] = sa2[4]; st[5] = 0; st[6] = sa2[6]; st[7] = sa2[7];
             st[0] = 0xB6B6u;
@@ -468,6 +479,13 @@ R60CODE static void r60_planes_prepare(void)
         static unsigned hold = 1u, rej_last, ring[5], ri, quiet, hold_prev;
 #define since R60_GATE_SINCE
         unsigned ven = R60_VIDEO_EN & 0x20u;
+#ifdef GAME_WRAM_VIDEO_REQUEST
+        /* The game can reset the camera as soon as it requests blanking,
+         * one tick before the interrupt updates the display port. Never
+         * present the old picture with that new scroll. On re-enable the
+         * hardware latch and the normal fill gate must both be ready. */
+        ven &= *(const volatile uint8_t *)SDRAM_WRAM_AT(GAME_WRAM_VIDEO_REQUEST);
+#endif
         extern volatile unsigned port_tile_load_serial;
         static unsigned load_seen, load_hold;
         /* The attract card/logo blitter replaces pictures without clearing video
@@ -572,7 +590,7 @@ R60CODE static void r60_planes_prepare(void)
     }
     if (direct) {
         R60_PKTA_LEN[nxt & 1u] |= R60_PKTA_DIRECT;
-        if (nxt & 1u) {                          /* the odd packet sits at 0x11800: a stub at 0x17000 points the 68K there */
+        if (nxt & 1u) {                          /* the odd packet sits at 0x11E00: a stub at 0x17000 points the 68K there */
             volatile uint16_t *st = R60_PKT_A_DW;
             st[1] = (uint16_t)(sa[1] | 0x0800u); st[2] = sa[2]; st[3] = sa[3]; st[4] = sa[4]; st[5] = 0; st[6] = sa[6]; st[7] = sa[7];
             st[0] = 0xB6B6u;
@@ -625,13 +643,9 @@ static void r60_publish_planes(void)
         const volatile uint32_t *sb = (const volatile uint32_t *)R60_PKTSTAGE(seq, 1);
         volatile uint32_t *da = (volatile uint32_t *)R60_PKT_A, *db = (volatile uint32_t *)R60_PKT_B;
         unsigned i;
-        /* During an atomic beast-cut switch the walk has already advanced
-         * r60_nt_shadow for this staged packet.  Do not overwrite an older
-         * framebuffer packet before the 68K clears both markers: losing
-         * either half would turn that shadow into a false promise, so the
-         * missing rows would never be sent again.  Leave PKTDONE behind to
-         * retry this immutable staging slot.  Outside that scoped transaction
-         * retain the established renderer cadence. */
+        /* The shadow already describes this staged pair. Leave PKTDONE
+         * behind until we can deliver both halves without replacing a
+         * pending transfer. */
 #ifdef R60_CUT_CENSUS
         if (r60_pf_cut_phase == 4u || r60_cut_trace_state == 1u) {
             r60_cut_publish_flags =
@@ -641,17 +655,20 @@ static void r60_publish_planes(void)
         }
 #endif
 #ifdef R60_WRAM_PLANES
-        if (!R60_DISPHOLD && seq == R60_PKTDONE) return;
-#endif
-        if ((r60_pf_cut_phase
-#ifdef R60_WRAM_PLANES
-             || !R60_DISPHOLD
-#endif
+        /* Replaying B during a hold would reclaim the bank while the
+         * master waits for it. For direct transfers the master checked
+         * both markers before writing A. Its marker now belongs to this
+         * same pair, so the slave must be free to finish B. */
+        if (seq == R60_PKTDONE) return;
+        unsigned check_bank = !(R60_PKTA_LEN[seq & 1u] & R60_PKTA_DIRECT);
+#else
+        unsigned check_bank = seq != R60_PKTDONE && (r60_pf_cut_phase
 #ifdef R60_CUT_FLIP
-             || (R60_PKTSTAGE(seq, 1)[1] & R60_PKT_RETURN)
+            || (R60_PKTSTAGE(seq, 1)[1] & R60_PKT_RETURN)
 #endif
-            ) && seq != R60_PKTDONE &&
-            (R60_PKT_A_U[0] == 0xB6B6u || R60_PKT_B_U[0] == 0xB6B6u)) {
+        );
+#endif
+        if (check_bank && (R60_PKT_A_U[0] == 0xB6B6u || R60_PKT_B_U[0] == 0xB6B6u)) {
 #ifdef R60_CUT_CENSUS
             r60_cut_publish_flags |= 0x0080u;
 #endif

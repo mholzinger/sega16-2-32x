@@ -30,7 +30,7 @@ if sys.argv[1:] == ['--winoff']:    # the Makefile asks: one source for the layo
     print('0x%X' % WINOFF)
     sys.exit(0)
 if len(sys.argv) < 3:
-    raise SystemExit("usage: gen_ld_ssf.py SRC DST [--workset-clipram=1|2] [--workset-code=4096|8192|fixed] [--launcher|--flat]")
+    raise SystemExit("usage: gen_ld_ssf.py SRC DST [--workset-clipram=1|2] [--workset-code=4096|8192|fixed] [--launcher] [--flat]")
 clipram = codebytes = 0
 fixedcode = launcher = flat = False
 for option in sys.argv[3:]:
@@ -50,8 +50,10 @@ for option in sys.argv[3:]:
         fixedcode=True
     else:
         raise SystemExit("workset code mode must be4096,8192 or fixed; no duplicate or unknown options")
-if flat and (launcher or not codebytes):
-    raise SystemExit("--flat requires a fixed-size workset code slot and excludes the launcher")
+if flat and not codebytes:
+    raise SystemExit("--flat requires a fixed-size workset code slot")
+if flat and launcher and codebytes != 4096:
+    raise SystemExit("flat launcher requires --workset-code=4096")
 src, dst = sys.argv[1], sys.argv[2]
 s = open(src).read()
 edits = [
@@ -93,6 +95,16 @@ pages = ("\t.spriteworkset 0x02380000 : AT(SIZEOF(.spriteworkset) == 0 ? 0 : 0x0
          "\tASSERT(ADDR(.opmrows) + SIZEOF(.opmrows) <= 0x022C0000, \".opmrows overflows into .portrom at 0x2C0000\")\n")
 if flat:
     pages += '\tASSERT(SIZEOF(.pages) == 0, "flat cartridge contains mapper pages")\n'
+if flat and launcher:
+    pages += """
+    .artbake6 0x021E1000 : AT(0x001E1000) { KEEP(*(.artbake6)) } > rom
+    ASSERT(SIZEOF(.artbake6) <= 0x6000, "sprite data overlaps window 4")
+    .fixedsprites 0x021EA000 : AT(0x001EA000) { KEEP(*(.fixedsprites)) } > rom
+    ASSERT(SIZEOF(.fixedsprites) == 0x4A000, "flat sprite data must end at speech")
+    ASSERT(ADDR(.artbake4) + SIZEOF(.artbake4) <= ADDR(.fixedsprites), "baked sprites overlap fixed sprite data")
+    ASSERT(_flat_cabinet == 0x023BA620, "cabinet must follow fixed music at its linked address")
+    ASSERT(_flat_cabinet_end <= _artbake_win5 && _artbake_win5 == 0x023FA600, "cabinet overlaps window 5")
+    """
 if codebytes:
     codeoff = 0x80000 - 64 - codebytes
     codeaddr = 0x02380000 + codeoff
@@ -241,6 +253,8 @@ if launcher:
     )
     end = '\t__romimg_end = __ramtext3_lma + __ramtext3_size;'
     assert s.count(end) == 1
+    if flat:
+        lt += '\tASSERT(LOADADDR(.launchtext) + SIZEOF(.launchtext) <= 0x001E1000, "launcher shim overlaps baked sprites")\n'
     s = s.replace(end, end + lt)
 open(dst, "w").write(s)
 print(f"{dst}: {'flat 4 MiB layout, fixed slot 7' if flat else 'CARTSSF layout'}")

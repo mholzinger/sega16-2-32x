@@ -357,7 +357,7 @@ def build(args, inputs):
             for i in range(macro_count))
     else:
         macro_count = macro_target_key = macro_max_records = 0
-    music = inputs[args.music]
+    music = inputs[args.music] if args.music is not None else b''
     if args.music_rom_offset is not None:
         require(args.base_rom is not None, '--music-rom-offset requires --base-rom')
         at = args.music_rom_offset
@@ -498,7 +498,9 @@ def main():
                         help='append one verified TP1 transition blob after ZB1/OR1')
     parser.add_argument('--macro-packets', type=Path,
                         help='append one verified owner-safe MC1 blob after TP1')
-    parser.add_argument('--music', type=Path, required=True)
+    music = parser.add_mutually_exclusive_group(required=True)
+    music.add_argument('--music', type=Path)
+    music.add_argument('--no-music', action='store_true', help='music lives outside the sprite data')
     parser.add_argument('--music-rom-offset', type=number)
     parser.add_argument('--page-address', type=number, default=0x02380000)
     parser.add_argument('--page-bytes', type=number, default=0x80000)
@@ -521,7 +523,11 @@ def main():
         for spec in args.global_chunk:
             address, path = spec.split(':', 1)
             args.global_chunks.append((number(address), Path(path)))
-        paths = [args.sprites, args.zoom_atlas, args.music] + args.corpus
+        paths = [args.sprites, args.zoom_atlas] + args.corpus
+        if args.music is not None:
+            paths.append(args.music)
+        else:
+            require(args.music_rom_offset is None, "--no-music excludes --music-rom-offset")
         paths += [path for path in (args.base_rom, args.global_index_json, args.global_index_bin,
                                     args.unscaled_manifest, args.transition_packets,
                                     args.macro_packets) if path]

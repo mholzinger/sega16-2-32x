@@ -1,7 +1,11 @@
-/* r60_launcher.c -- loads and runs the launcher from its own cart page, before the game
+/* r60_launcher.c -- loads and runs the launcher before the game
  * starts. LAUNCHER=1. KIT (the mechanism; the launcher itself is per title: introlab/).
  *
- * THE PAGE (tools/launcher_page.py, sh_src/pages_data.s) is linked after the last game
+ * WITH CART_FLAT the cabinet is permanently visible after the music in slot 7.
+ * The loader keeps the same stack, checksum, cache and handoff protocol. It
+ * issues no mapper request. The page number in launcher_stat is then 7.
+ *
+ * WITH CART_SSF THE PAGE (tools/launcher_page.py, sh_src/pages_data.s) is linked after the last game
  * page, so its number is derived from its label and follows the game's page layout. Like
  * every page shown in slot 7 it begins with the music data, which the game's 68K reads
  * through that window on every vblank; the launcher follows at LAUNCHER_BASE. Slot 7
@@ -51,7 +55,9 @@
 #define VBLANKS ((volatile uint32_t *)0x26028E40u)      /* R60_DIAG[0]: the primary's vblank interrupt count (r60_main.c) */
 #define CACHE_PURGE() (*(volatile uint8_t *)0xFFFFFE92u = 0x11u)   /* CCR: enabled + purge, as r60_main.c's page switch */
 
+#ifndef CART_FLAT
 extern const uint8_t launcher_page_blob[];
+#endif
 extern uint32_t launchtext_start[], launchtext_end[], launchtext_load[];
 volatile uint32_t launcher_stat_mem[10];
 /* primary -> secondary: 2 = .launchtext is in place, 1 = run your entry, 0xFFFF = leave.
@@ -80,6 +86,7 @@ __asm__(
 "	nop\n"
 "	.text\n");
 
+#ifndef CART_FLAT
 LTEXT static void launch_page(unsigned page)
 {
     while (MARS_SYS_COMM10 != 0) ;
@@ -87,6 +94,7 @@ LTEXT static void launch_page(unsigned page)
     while (MARS_SYS_COMM10 != 0) ;
     CACHE_PURGE();
 }
+#endif
 
 LTEXT static uint32_t launch_sum(void)
 {
@@ -99,12 +107,18 @@ LTEXT static uint32_t launch_sum(void)
 LTEXT static void launch_primary(void)
 {
     volatile uint32_t *head = LPAGE + 4;                /* the program's table, after the launcher's header */
+#ifdef CART_FLAT
+    unsigned page = 7u;
+#else
     unsigned page = (unsigned)(((uintptr_t)launcher_page_blob - 0x02000000u) >> 19);
+#endif
     uint32_t t0 = *VBLANKS, ok;
     while (launcher_cmd != 3u) ;                        /* the secondary has left the cart */
     launcher_stat[0] = page;
     launcher_stat[5] = SLOT7[0];
+#ifndef CART_FLAT
     launch_page(page);
+#endif
     launcher_stat[1] = LPAGE[0];
     launcher_stat[3] = LPAGE[2];
     launcher_stat[2] = launch_sum();
@@ -123,7 +137,9 @@ LTEXT static void launch_primary(void)
         while (launcher_cmd != 0u) ;
         for (d = (uint32_t *)head[10], e = (uint32_t *)head[11]; d < e; ) *d++ = 0;   /* the borrow goes back as it came */
     }
+#ifndef CART_FLAT
     launch_page(GAME_PAGE);
+#endif
     launcher_stat[6] = SLOT7[0];
     launcher_stat[7] = !ok ? 0xBAD0u : launcher_stat[6] == launcher_stat[5] ? 0x600Du : 0xBAD1u;
     launcher_stat[8] = *VBLANKS - t0;

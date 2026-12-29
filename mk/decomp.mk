@@ -180,6 +180,10 @@ endif
 ifdef PORTGODMODE
 SHCCFLAGS += -DPORT_GODMODE
 endif
+# Only the assisted level-one visual regression fixture clears scroll locks.
+ifeq ($(PORTSPRITEREPLAY),1)
+SHCCFLAGS += -DPORT_SPRITE_REPLAY
+endif
 # PORTFORM=N [PORTFORMTICK=T] = MEASUREMENT ONLY: raise P1's target form to N from game tick T
 # (sh_src/port_l2.c), so a short tape meets the transformation cut. Arcade twin: GD_FORM.
 ifdef PORTFORM

@@ -556,8 +556,8 @@ static __attribute__((noinline, section(".ramtext2"))) void r60_request_flip(voi
 #endif
 
 #ifdef R60_WRAM_PLANES
-/* The launcher build has more room for these helpers in the main code area. */
-#ifdef LAUNCHER
+/* Only the paged launcher has room in the main code area. */
+#if defined(LAUNCHER) && !defined(CART_FLAT)
 static R60CODE __attribute__((noinline))
 #else
 static __attribute__((noinline, section(".ramtext2")))
@@ -910,6 +910,7 @@ R60CODE void s_main(void)
                         }
                         if (ok) ks_keep[i2] |= 1u;
                     }
+                    r60_recheck_kept(bk, nn, chg);
                 }
             }
             {   /* zero the spans this bank's sprites drew two passes ago */

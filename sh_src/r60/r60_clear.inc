@@ -10,7 +10,7 @@
 #define CX_SETN(bk, li, v) (r60_rowspan_n[bk] = (uint16_t)(v))
 /* zero groups [g0, g1) of canvas row y: the line's ROWFILL rule (short -> CPU stores after the fill in
  * flight, sw154; else the fill engine, split at 256-word boundaries) */
-#if defined(R60_WRAM_PLANES) && !defined(LAUNCHER)
+#if defined(R60_WRAM_PLANES) && (!defined(LAUNCHER) || defined(CART_FLAT))
 static __attribute__((noinline, section(".ramtext2")))
 #else
 static CXCODE
@@ -328,5 +328,33 @@ static __attribute__((noinline)) void r60_text_touched(const uint16_t *b)
         cleared_rows[y >> 5] |= 1u << (y & 31u);
         if (b[0] < cl_x0[r]) cl_x0[r] = b[0];
         if (b[1] > cl_x1[r]) cl_x1[r] = b[1];
+    }
+}
+
+/* A record can match its previous draw and still need repainting (text,
+ * priority or a neighbour changed). Its old spans will be cleared. The
+ * forward pass protects later records, but a clear can also erase a lower
+ * layer that pass already chose to keep. Propagate those newly scheduled
+ * clears until no retained box overlaps one. Each record is processed at
+ * most once. Changed records were already checked against every keeper. */
+static __attribute__((noinline)) void r60_recheck_kept(unsigned bk, unsigned n,
+                                                       uint8_t *changed)
+{
+    unsigned i, j;
+    for (i = 0; i < n;) {
+        const uint16_t *a = ks_box[bk][i];
+        if (changed[i] || R60_KS_KEEP_DRAW(i)) { ++i; continue; }
+        changed[i++] = 1;
+        if (a[0] >= a[1] || a[2] >= a[3]) continue;
+        for (j = 0; j < n; ++j) {
+            const uint16_t *b = ks_box[bk][j];
+            if (!R60_KS_KEEP_DRAW(j)) continue;
+            if (a[0] < b[1] && b[0] < a[1] && a[2] < b[3] && b[2] < a[3]) {
+                ks_keep[j] = 0;
+                ks_repunch[j] = 0;
+                /* Visit an earlier layer again to propagate its own clear. */
+                if (j < i) i = j;
+            }
+        }
     }
 }

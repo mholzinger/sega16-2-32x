@@ -33,4 +33,4 @@ sh_src/mars4.ld: sh_src/mars.ld
 sh_src/mars4s.ld: sh_src/mars4.ld tools/gen_ld_ssf.py $(FLAGSTAMP)
 	python3 tools/gen_ld_ssf.py $< $@ $(R60_CODE_LD_ARGS) $(if $(LAUNCHER),--launcher)
 sh_src/mars4flat.ld: sh_src/mars4.ld tools/gen_ld_ssf.py $(FLAGSTAMP)
-	python3 tools/gen_ld_ssf.py $< $@ $(R60_CODE_LD_ARGS) --flat
+	python3 tools/gen_ld_ssf.py $< $@ $(R60_CODE_LD_ARGS) --flat $(if $(LAUNCHER),--launcher)
