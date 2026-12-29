@@ -16,13 +16,13 @@ defence against cross-rom contamination) and reports, per read:
 A read is PRESENT when nonblack >= 90 and top < 60. Nothing here decides what it MEANS:
 a pad control (LAYOUTPROBE=1) says whether a verdict belongs to the feature or the layout.
 """
+from pathlib import Path
 import os, subprocess, sys, time, struct, zlib, collections
 
 HOST = os.environ.get("MISTER")
 if not HOST:
     raise SystemExit("rig_bg: set MISTER=root@mister.office.local (decompile) "
                      "or root@mister.tv.local (builder). No default, on purpose.")
-HOSTNAME = HOST.split("@")[-1]
 SHOTS = "/media/fat/screenshots/S32X"
 
 
@@ -32,24 +32,10 @@ def sh(c):
 
 
 def launch(rom):
-    subprocess.run(["curl", "-s", "-m", "10", "-X", "POST", "-H", "Content-Type: application/json",
-                    # the API wants the rom's FULL PATH on the rig, the way
-                    # tools/mister_push.sh sends it -- "Sega32X/<rom>" is refused
-                    # with "no system found" and the old rom keeps running, which
-                    # reads as a perfectly repeatable verdict for the wrong build.
-                    "-d", '{"path":"/media/fat/games/S32X/%s"}' % rom,
-                    "http://%s:8182/api/games/launch" % HOSTNAME],
-                   capture_output=True)
-    # /tmp/remote.log IS THE SIGNAL, AND IT IS WRITTEN LATE. Reading it straight after the
-    # curl returns the PREVIOUS launch's line, which is how a read of the wrong build looks
-    # like a clean verdict (2026-10-06). Poll for this rom's own "game started".
-    stem = rom.replace(".32x", "")
-    for _ in range(12):
-        time.sleep(1)
-        line = sh("tail -10 /tmp/remote.log | grep 'game started' | grep '%s' | tail -1" % stem)
-        if line:
-            return line
-    return "NO LAUNCH CONFIRMED for " + rom
+    push = Path(__file__).resolve().with_name("mister_push.sh")
+    result = subprocess.run([str(push), "--launch-only", rom],
+                            check=True, stdout=subprocess.PIPE, text=True)
+    return next(line for line in result.stdout.splitlines() if "launch log confirmed:" in line)
 
 
 def unpng(path):

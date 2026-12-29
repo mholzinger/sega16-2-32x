@@ -1,32 +1,31 @@
 #!/bin/sh
-# Copy a rom to the MiSTer and launch it, the way the rig recipes do
-# (docs/handoff/HANDOFF-DREQ.md "THE RIG").
+# Deploy an S32X test ROM to the mounted games SSD.
+#   tools/mister_push.sh --name mister.office.local rom/s16.32x [dest-name]
+#   tools/mister_push.sh --name mister.office.local -n rom/s16.32x
+#   tools/mister_push.sh --name mister.office.local --mgl rom/s16.32x
+#   tools/mister_push.sh --name mister.office.local --launch-only s16.32x
 #
-#   tools/mister_push.sh rom/night/vi25.32x
-#   tools/mister_push.sh -n rom/s16.32x        # copy only, no launch
-#   tools/mister_push.sh rom/s16.32x probe.32x # land under another name
-#   tools/mister_push.sh --name mister.tv.local rom/s16.32x   # the other rig
-#
-# THERE ARE TWO RIGS (2026-09-27) AND NEITHER IS THE DEFAULT:
-# mister.office.local belongs to the DECOMPILE thread, mister.tv.local to the
-# BUILDER. --name is REQUIRED. It takes the host and sets both the ssh
-# target and the launch API host together, because setting one and forgetting
-# the other is the mistake that env overrides invite -- and a push landing on
-# the wrong rig is indistinguishable from a rom that did not take.
-#
-# Still overridable by environment, and --name wins over MISTER:
-#   MISTER=root@other.local  MISTER_HOST=other.local  MISTER_DIR=/path
+# --name chooses the rig. MISTER or MISTER_HOST can also select the host.
+# The default launch uses the HTTP API and requires a fresh matching log.
+# --mgl uses the MiSTer command pipe. Verify the result with a fresh shot.
+# -n / --no-launch stages files only. --launch-only reuses a staged ROM.
+# ROMs go under $GAMES_SSD/S32X/_LLM_TESTING. MGLs are opt-in and live
+# only under /media/fat/_LLM_TESTING. There is no SD fallback.
 
 set -e
 
 launch=1
+copy=1
+mgl=0
 name_opt=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --name) [ $# -ge 2 ] || { echo "$0: --name requires a host" >&2; exit 2; }; name_opt="$2"; shift 2 ;;
         --name=*) name_opt="${1#--name=}"; shift ;;
         -n|--no-launch) launch=0; shift ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --mgl) mgl=1; shift ;;
+        --launch-only) copy=0; shift ;;
+        -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         --) shift; break ;;
         -*) echo "$0: unknown option $1" >&2; exit 2 ;;
         *) break ;;
@@ -51,38 +50,92 @@ if [ -z "$MISTER" ] && [ -z "$MISTER_HOST" ]; then
 fi
 MISTER="${MISTER:-root@$MISTER_HOST}"
 MISTER_HOST="${MISTER_HOST:-${MISTER#*@}}"
-MISTER_DIR="${MISTER_DIR:-/media/fat/games/S32X}"
-MISTER_DIR="${MISTER_DIR%/}"
+if [ "${MISTER#*@}" != "$MISTER_HOST" ]; then
+    echo "$0: SSH and launch hosts must match" >&2
+    exit 2
+fi
+if [ -n "${MISTER_DIR:-}" ]; then
+    echo "$0: unset MISTER_DIR. Test storage is selected on the rig." >&2
+    exit 2
+fi
 
-if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-    echo "usage: $0 [-n] <rom> [dest-name]" >&2
+if [ $# -lt 1 ] || [ $# -gt 2 ] ||
+   { [ "$copy" = 0 ] && [ "$#:$launch" != 1:1 ]; }; then
+    echo "usage: $0 --name host [-n] [--mgl] <rom> [dest-name] or --launch-only <name>" >&2
     exit 2
 fi
 
 rom="$1"
-if [ ! -f "$rom" ]; then
-    echo "$0: no such file: $rom" >&2
-    exit 1
+if [ "$copy" = 0 ]; then
+    name=$rom
+else
+    if [ ! -f "$rom" ]; then
+        echo "$0: no such file: $rom" >&2
+        exit 1
+    fi
+    name="${2:-$(basename "$rom")}"
 fi
-name="${2:-$(basename "$rom")}"
-# A destination is a basename, not another remote path. Control characters also
-# cannot be represented unambiguously in the launch log protocol.
-case "$name" in ''|.|..|*/*) echo "$0: destination must be a basename" >&2; exit 2 ;; esac
-# Preserve the validated scp transport. Its legacy remote shell cannot safely
-# receive arbitrary path text, so refuse it rather than silently changing to -O.
-case "$name$MISTER_DIR" in *[!a-zA-Z0-9_./-]*)
-    echo "$0: remote paths support ASCII letters, digits, underscore, dot, slash and hyphen only" >&2
-    exit 2 ;;
+case "$name" in
+    ''|.*|-*|*[!a-zA-Z0-9_.-]*|*.[mM][gG][lL])
+        echo "$0: expected a safe ROM basename, e.g. probe.32x" >&2
+        exit 2 ;;
 esac
-dest="$MISTER_DIR/$name"
+if [ "$mgl" = 1 ] && [ "${name%.32x}" = "$name" ]; then
+    echo "$0: --mgl requires a .32x destination" >&2
+    exit 2
+fi
+
+remote() { ssh -o BatchMode=yes -o ConnectTimeout=8 "$MISTER" "$1"; }
+resolver=$(cat "$(dirname "$0")/mister_storage.sh")
+# The resolver ends in the checked test directory. A stale link or a
+# directory with the target name could redirect scp elsewhere.
+resolver="$resolver
+test ! -L '$name' && test ! -d '$name'"
+dir=$(remote "$resolver") || exit 1
+case "$dir" in
+    /media/usb[0-9]/games/S32X/_LLM_TESTING) ;;
+    *) echo "$0: invalid SSD response" >&2; exit 1 ;;
+esac
+dest="$dir/$name"
+echo "rig     $MISTER_HOST"
+if [ "$copy" = 1 ]; then
+    echo "deploy  $rom -> $MISTER:$dest  ($(wc -c < "$rom" | tr -d ' ') bytes)"
+    scp -q -o BatchMode=yes -o ConnectTimeout=8 "$rom" "$MISTER:$dest"
+    digest=$(shasum -a 256 < "$rom" | awk '{print $1}')
+    actual=$(remote "sha256sum '$dest'")
+    if [ -z "$digest" ] || [ "${actual%% *}" != "$digest" ]; then
+        echo "$0: ROM verification failed" >&2
+        exit 1
+    fi
+    echo "verified $dest $digest"
+else
+    remote "test -f '$dest'"
+fi
+
+if [ "$mgl" = 1 ]; then
+    # The file path is relative to the core's games/S32X directory, even
+    # when the MGL itself lives in a different menu folder.
+    links=/media/fat/_LLM_TESTING
+    link="$links/${name%.32x}.mgl"
+    xml="<mistergamedescription>
+  <rbf>_Console/S32X</rbf>
+  <file delay=\"3\" type=\"f\" index=\"0\" path=\"../../../${dest#/media/}\"/>
+</mistergamedescription>"
+    remote "set -e
+        test ! -L '$links'
+        mkdir -p '$links'
+        test ! -L '$link'
+        printf '%s\n' '$xml' > '$link'"
+    echo "mgl     $link"
+    [ "$launch" = 1 ] || exit 0
+    remote "test -p /dev/MiSTer_cmd && timeout 8 sh -c 'echo load_core $link > /dev/MiSTer_cmd'"
+    echo "MGL launch requested. Verify with a fresh ROM-named screenshot."
+    exit 0
+fi
+[ "$launch" = 1 ] || exit 0
+
 # Quote ssh command arguments independently of the local shell.
 shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\''/g")"; }
-
-echo "deploy  $rom -> $MISTER:$dest  ($(wc -c < "$rom" | tr -d ' ') bytes)"
-echo "rig     $MISTER_HOST"
-scp -q "$rom" "$MISTER:$dest"
-
-[ "$launch" = 1 ] || exit 0
 
 # Capture the boundary BEFORE the API request. Neither old matching lines nor
 # ACTIVEGAME prove that this invocation launched anything. stat is BusyBox/GNU.

@@ -247,10 +247,15 @@ static volatile uint32_t r60_mc_live_stat[8];
 #if R60_MC_MAX_RECORDS == 0 || R60_MC_MAX_RECORDS >= 64
 #error "generated macro record bound is invalid"
 #endif
-static r60_mc_record
-    r60_mc_live_records[R60_MC_MAX_RECORDS];
-static r60_mc_metadata
-    r60_mc_live_metadata[R60_MC_MAX_RECORDS];
+#ifdef R60_BARE_MACRO_SCRATCH
+/* Each admission fills both arrays before publishing the live plan. */
+#define R60_MC_SCRATCH __attribute__((section(".macro_scratch")))
+#else
+#define R60_MC_SCRATCH
+#endif
+static r60_mc_record r60_mc_live_records[R60_MC_MAX_RECORDS] R60_MC_SCRATCH;
+static r60_mc_metadata r60_mc_live_metadata[R60_MC_MAX_RECORDS] R60_MC_SCRATCH;
+#undef R60_MC_SCRATCH
 static uint8_t r60_mc_live_first, r60_mc_live_count, r60_mc_live_active;
 static uint8_t r60_mc_live_skip_first, r60_mc_live_skip_count;
 static volatile uint32_t r60_mc_live_enabled = R60_SPRITE_MACRO_LIVE_INITIAL;
@@ -359,7 +364,9 @@ static __attribute__((noinline)) int r60_mc_draw_live(
     unsigned local, stores = 0u, k;
     r60_mc_record *mr;
     r60_mc_metadata *mm;
+#ifndef R60_MACRO_PHASE_GATE
     if (r60_mc_live_enabled != 1u) return 0;
+#endif
     if (r60_mc_live_skip_count) {
         if (index >= r60_mc_live_skip_first &&
             index < (unsigned)r60_mc_live_skip_first + r60_mc_live_skip_count) {

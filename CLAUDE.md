@@ -10,6 +10,13 @@ The port currently renders System 16 entirely in software into the 32X
 framebuffer and ships at 20 Hz. `ARCHITECTURE.md` explains why, and
 what the plan is.
 
+## MiSTer storage
+
+Follow [the MiSTer testing rules](AGENTS.md#mister-testing) for every rig
+script. Use `tools/mister_push.sh` for SSD-only test ROMs. Optional MGLs
+belong in `/media/fat/_LLM_TESTING/`. Never stage builds in the SD games
+directory or at the SD root.
+
 ## What kind of work this is
 
 This is hardware-archaeology and homebrew console development on a

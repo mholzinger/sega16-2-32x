@@ -48,6 +48,9 @@ static void slim_walk(volatile uint16_t *e, uint16_t cnt
             tiles=e[1];
             if (!r60_tb_valid(first,tiles,(unsigned)(cnt-i),258u) ||
                 from+4uL+32uL*tiles>source_end) { r60_tb_rx[3]++; return; }
+#ifdef R60_WRAM_DMA
+            r60_vram_upload(e + 2, (uint16_t)(tiles * 16u), (uint16_t)(first * 32u));
+#else
             {
                 uint16_t words=(uint16_t)(tiles*16u);
                 uint32_t va=(uint32_t)first*32u, src=(from+4u)>>1;
@@ -59,6 +62,7 @@ static void slim_walk(volatile uint16_t *e, uint16_t cnt
                 *(volatile uint16_t*)VDP_CTRL_PORT=(uint16_t)(0x9700u|((src>>16)&127u));
                 *vdp_ctrl_wide=((uint32_t)(0x4000u|(va&0x3FFFu))<<16)|((va>>14)|0x80u);
             }
+#endif
             r60_tb_rx[0]++; r60_tb_rx[1]+=tiles;
             if (tiles>r60_tb_rx[2]) r60_tb_rx[2]=tiles;
             r60_md_completed();
@@ -72,6 +76,9 @@ static void slim_walk(volatile uint16_t *e, uint16_t cnt
             if (!(w0&0x3FFu)) { r60_tb_rx[3]++; return; }
 			uint32_t va = (uint32_t)(w0 & 0x03FFu) * 32u;
 			if (va + 32u <= 0xB000u) {
+#ifdef R60_WRAM_DMA
+				r60_vram_upload(e + 1, 16u, (uint16_t)va);
+#else
 				uint32_t src = ((uint32_t)(e + 1)) >> 1;
 				*(volatile uint16_t*)VDP_CTRL_PORT = 0x8F02;
 				*(volatile uint16_t*)VDP_CTRL_PORT = 0x9310;
@@ -81,6 +88,7 @@ static void slim_walk(volatile uint16_t *e, uint16_t cnt
 				*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9700 | ((src >> 16) & 0x7F));
 				*vdp_ctrl_wide = ((uint32_t)(0x4000u | (va & 0x3FFFu)) << 16)
 					| (((va >> 14) & 3u) | 0x80u);
+#endif
                 r60_md_completed();
 			}
 			e += 17;

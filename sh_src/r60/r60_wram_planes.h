@@ -6,6 +6,10 @@
 /* Leave the cabinet smoke and audio code its own work RAM. */
 #ifdef CART_FLAT
 #define R60_WRAM_PLANES_A_MAX 1280u
+#elif defined(LAUNCHER) && defined(R60_WRAM_DMA)
+/* Reserve 256 bytes for DMA staging and code below the cabinet at
+ * 0xFF4980. Larger packets use the direct path with WRAM staging. */
+#define R60_WRAM_PLANES_A_MAX 704u
 #else
 #define R60_WRAM_PLANES_A_MAX 832u
 #endif

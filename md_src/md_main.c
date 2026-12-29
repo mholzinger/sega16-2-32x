@@ -139,6 +139,9 @@ static uint8_t md_hold_seen, md_hold;
 /* RAMCODE (2026-09-06): the consume ran from cart ROM under the master's
  * compose traffic (nm: 0x8c0b48) — a 4-6x fetch-stall on every
  * instruction; consume B measured 14 lines for a 280-word chunk. */
+#ifdef R60_WRAM_DMA
+#include "md_wram_dma.inc"
+#endif
 #include "md_slim.inc"
 #include "md_consume.inc"
 #ifdef FBX_STAGE

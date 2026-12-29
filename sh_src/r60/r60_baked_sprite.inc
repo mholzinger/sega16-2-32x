@@ -346,6 +346,14 @@ static uint16_t r60_page_seen;
 /* the record through the bake, 1 = drawn (spans, box, rects, rowpix as r60_sprite would), 0 = not here */
 #ifdef R60_SCALED_BAKE
 #define R60_ZB_STAT(k,v) ((void)0)
+#ifdef R60_ZB_PROOFS
+static struct r60_zb_proofs r60_zb_validated;
+#define R60_ZB_CACHE (&r60_zb_validated)
+#define R60_ZB_RESET() r60_zb_forget(R60_ZB_CACHE)
+#else
+#define R60_ZB_CACHE 0
+#define R60_ZB_RESET() ((void)0)
+#endif
 /* Cold cart helper: generated bounds describe ONLY this page-local raw ZB1.
  * AB1's wire byte count also includes global bodies and is not its local extent. */
 static __attribute__((noinline,section(".r60worker"))) uint32_t r60_zb_lookup(
@@ -354,9 +362,9 @@ static __attribute__((noinline,section(".r60worker"))) uint32_t r60_zb_lookup(
     )
 {
     unsigned pose_index;
-    const volatile uint32_t *frame=r60_ws_zb_find_index(R60_PAGE_CURRENT,
+    const volatile uint32_t *frame=r60_ws_zb_lookup(R60_PAGE_CURRENT,
         (const volatile uint32_t *)SPRITE_WORKSET_ZB1_ADDRESS,
-        SPRITE_WORKSET_ZB1_BYTES,key,zoom,&pose_index);
+        SPRITE_WORKSET_ZB1_BYTES,key,zoom,&pose_index,R60_ZB_CACHE);
     if(!frame)return 0u;
     *run_plan=r60_ws_or_find(R60_PAGE_CURRENT,
         (const volatile uint32_t *)SPRITE_WORKSET_OPAQUE_RUNS_ADDRESS,

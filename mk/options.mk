@@ -675,8 +675,27 @@ ifeq ($(R60CUTCENSUS),1)
 SHCCFLAGS += -DR60_CUT_CENSUS
 MDCCFLAGS += -DR60_CUT_CENSUS
 endif
+# Optional SH-2 register loop between idle polls. Zero keeps the original timing.
+ifneq ($(strip $(R60IDLESPINS)),)
+SHCCFLAGS += -DR60_IDLE_SPINS=$(R60IDLESPINS)
+endif
 ifeq ($(R60CUTFLIP),1)
 SHCCFLAGS += -DR60_CUT_FLIP
+endif
+# The VDP may decode a 32X framebuffer DMA address as a work RAM mirror.
+# Keep the plane queue and stage its direct/blank fallbacks on the 68000 too.
+ifeq ($(R60WRAMDMA),1)
+ifneq ($(R60WRAMPLANES),1)
+$(error R60WRAMDMA requires R60WRAMPLANES=1)
+endif
+ifndef PALFIRST
+$(error R60WRAMDMA requires PALFIRST=1)
+endif
+MDCCFLAGS += -DR60_WRAM_DMA
+# The SH-2 producer and 68000 consumer must share the cabinet queue limit.
+ifeq ($(LAUNCHER),1)
+SHCCFLAGS += -DR60_WRAM_DMA
+endif
 endif
 ifeq ($(R60WRAMPLANES),1)
 ifneq ($(R60CUTFLIP),1)
@@ -807,6 +826,13 @@ CPORT_ENTRY_GUARDS ?= $(GAME_CPORT_ENTRY_GUARDS)
 SHCCFLAGS += -DR60_WORKSET -Ish_src/r60 -Igames/$(GAME)
 SHASFLAGS += --defsym R60_WORKSET=1 --defsym R60_RAW_ZOOM_EXTENTS=1
 endif
+# Opt-in. Remember successful raw ZB1 row bounds checks for this page lease.
+ifeq ($(R60ZBPROOFS),1)
+ifneq ($(R60WORKSET),1)
+$(error R60ZBPROOFS requires R60WORKSET=1)
+endif
+SHCCFLAGS += -DR60_ZB_PROOFS
+endif
 # R60ZOOMRUN=1: one prevalidated longest opaque interval per scaled packet row.
 # The row copier branches only at segment boundaries; the accepted ZB1 packet
 # and normal line remain byte-for-byte unchanged when this experiment is off.
@@ -886,7 +912,20 @@ endif
 # Both the scalar control and live diagnostic compile and call identical code.
 # Only this volatile data initializer differs, keeping code/BSS layout stable
 # enough for a meaningful frame-for-frame differential.
-SHCCFLAGS += -DR60_SPRITE_MACRO_LIVE_INITIAL=$(if $(R60MACROLIVEDRAW),1,2)
+# The Bare pack selects bit 1 of the leased snapshot's eligibility mask.
+SHCCFLAGS += -DR60_SPRITE_MACRO_LIVE_INITIAL=$(if $(R60BAREPACK),2,$(if $(R60MACROLIVEDRAW),1,2))
+endif
+ifdef R60BAREPACK
+ifneq ($(R60BAREPACK):$(CARTFLAT):$(R60MACROLIVE):$(R60MACROLIVEDRAW),1:1:1:1)
+$(error R60BAREPACK requires CARTFLAT=1 R60MACROLIVE=1 R60MACROLIVEDRAW=1)
+endif
+ifndef R60MACROPACKETS
+$(error R60BAREPACK requires R60MACROPACKETS)
+endif
+ifdef R60RIGSPLIT
+$(error R60BAREPACK and R60RIGSPLIT share the 0x06030C00 scratch range)
+endif
+SHCCFLAGS += -DR60_MACRO_PHASE_GATE -DR60_BARE_MACRO_SCRATCH
 endif
 # R60BKHOIST=1: keep the baked-row palette transform constants in high
 # registers for the complete sprite instead of rebuilding and saving them for

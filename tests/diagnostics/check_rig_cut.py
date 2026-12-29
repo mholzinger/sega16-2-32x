@@ -22,6 +22,10 @@ if kind=='curl':
  sys.exit(0)
 if kind=='ssh':
  command=sys.argv[-1]
+ if '/proc/mounts' in command:print('/media/usb0/games/S32X/_LLM_TESTING');sys.exit(0)
+ if command.startswith('sha256sum '):
+  import hashlib
+  print(hashlib.sha256(b'test rom').hexdigest(),'rom');sys.exit(0)
  if command=='true' or command=='touch /tmp/rig_cut_mark':sys.exit(0)
  if command=='cat /var/log/ACTIVEGAME':print('stale-selected-metadata.32x');sys.exit(0)
  if command.startswith('cd /media/fat/screenshots/'):

@@ -5475,6 +5475,26 @@ def _spr_term_fix(txt):
 out = [_spr_term_fix(_c) for _c in out]
 _pass_report('sprite terminator word 2 (P68 dropped)', _spt[0], 1)
 
+# IRQ4 visits 256 priority tags in ascending order. A set sign bit means
+# empty. The table starts at aligned WRAM offset 0x2c80. Check four tags
+# only at group boundaries, keeping the byte path for mixed groups.
+_priority_head = """      sVar6 = 0xff;
+      pbVar8 = &DAT_ffffec80;
+      do {
+"""
+_priority_skip = """        if ((sVar6 & 3) == 3) {
+          unsigned int tags;
+          __builtin_memcpy(&tags, __builtin_assume_aligned(pbVar8, 4), sizeof tags);
+          if ((tags & 0x80808080u) == 0x80808080u) {
+            pbVar8 += 4;
+            sVar6 -= 4;
+            continue;
+          }
+        }
+"""
+_pass_report('IRQ4 priority group scan', sum(c.count(_priority_head) for c in out), 1)
+out = [c.replace(_priority_head, _priority_head + _priority_skip) for c in out]
+
 # ---- THE PALETTE-SLOT BLOCK INIT: ONE ADDRESS, TWO WIDTHS ----------------------------
 # prog68k.bin 0x3B08: `lea 0xfffff400,%a0; lea 0x4120,%a1; movel (a1)+,(a0)+; movel
 # (a1),(a0)` copies 8 ROM bytes over 0xFFF400..407 -- the slot counter (byte, read by
@@ -6953,6 +6973,19 @@ if os.environ.get('CPORT_ENTRY_GUARDS'):
         raise SystemExit('cport_prep: ' + str(_error))
     out = [_guarded]
     _pass_report('conditional native entry guards inserted', _nguards, 1)
+# IRQ4 copies only the first three words of each 16-byte record. Both
+# 0xFFF800 + (tag << 4) and the sprite snapshot are four-byte aligned.
+# Keep the generic byte-safe loads elsewhere (many 68K longs are not).
+_sprite_copy = """          *p_A2 = LD32U((W68PTR(0xFFF800u) + (iVar1)));
+          p_A2[1] = LD32U((W68PTR(0xFFF804u) + (iVar1)));
+          p_A2[2] = LD32U((W68PTR(0xFFF808u) + (iVar1)));"""
+_aligned_copy = """          typedef unsigned int sprite_word __attribute__((__may_alias__));
+          const sprite_word *src = (const sprite_word *)(W68PTR(0xFFF800u) + iVar1);
+          p_A2[0] = src[0];
+          p_A2[1] = src[1];
+          p_A2[2] = src[2];"""
+_pass_report('IRQ4 aligned sprite copy', sum(c.count(_sprite_copy) for c in out), 1)
+out = [c.replace(_sprite_copy, _aligned_copy) for c in out]
 open(os.path.join(outdir, 'altbeast_port.c'), 'w').write('\n'.join(out))
 # the hand-defined gap handler (see "handler 0x24A4" above) must be visible to the
 # dispatcher unit too: objdispatch.c includes protos.h, not altbeast_port.c (rd42:

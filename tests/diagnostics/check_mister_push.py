@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise launch-log freshness with fake local commands; never contact a rig."""
 import json
+from xml.etree import ElementTree
 import os
 from pathlib import Path
 import subprocess
@@ -65,6 +66,19 @@ if kind == "curl":
     sys.exit(0)
 if kind == "ssh":
     command = sys.argv[-1]
+    if "/proc/mounts" in command:
+        if mode == "absent": sys.exit(1)
+        print("/media/usb3/games/S32X/_LLM_TESTING" if mode != "bad_dir" else "/media/fat/games")
+        sys.exit(0)
+    if command.startswith("sha256sum "):
+        import hashlib
+        print(hashlib.sha256(b"fake rom" if mode != "mismatch" else b"stale").hexdigest(), "rom")
+        sys.exit(0)
+    if command.startswith("test -f "): sys.exit(0)
+    if command.startswith("test -p "): sys.exit(0)
+    if "mistergamedescription" in command:
+        command = command.replace("/media/fat/", str(root) + "/sd/")
+        sys.exit(subprocess.run(["/bin/sh", "-c", command]).returncode)
     if command.startswith("if [") and mode == "baseline_error": sys.exit(1)
     if command.startswith("sh -c") and mode == "poll_error": sys.exit(1)
     if command.startswith("if [") and mode == "bad_boundary":
@@ -96,24 +110,42 @@ def check(mode, *, expect=0, options=(), dest="target.32x", named=True):
             env.pop(key, None)
         env.update(PATH=str(bindir) + os.pathsep + env["PATH"],
                    PUSH_TEST_ROOT=str(root), PUSH_TEST_MODE=mode)
+        if mode == "override":
+            env["MISTER_DIR"] = "/media/fat/games/S32X"
         args = ["sh", str(SCRIPT)]
         if named:
             args += ["--name", "test.invalid"]
-        args += [*options, str(rom), dest]
+        args += [*options, dest] if "--launch-only" in options else [*options, str(rom), dest]
         result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
         assert result.returncode == expect, (mode, result.returncode, result.stdout, result.stderr)
         calls_file = root / "calls.jsonl"
         calls = [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
         names = [call[0] for call in calls]
-        if expect == 0 and "--no-launch" not in options:
+        directory = "/media/usb3/games/S32X/_LLM_TESTING/"
+        if mode in ("absent", "bad_dir", "override") or expect == 2:
+            assert "scp" not in names
+        if mode in ("mismatch", "absent", "bad_dir", "override"):
+            assert "curl" not in names and not (root / "sd").exists()
+        if "--launch-only" in options:
+            assert "scp" not in names
+        if "--mgl" in options and expect == 0:
+            link = root / "sd/_LLM_TESTING/target.mgl"
+            ref = ElementTree.parse(link).find("file").get("path")
+            assert ref == "../../../usb3/games/S32X/_LLM_TESTING/target.32x"
+            loads = [c[-1] for c in calls if "load_core " in c[-1]]
+            assert len(loads) == (0 if "--no-launch" in options else 1)
+            if loads:
+                assert "load_core /media/fat/_LLM_TESTING/target.mgl " in loads[0]
+            assert "curl" not in names
+        if expect == 0 and "--no-launch" not in options and "--mgl" not in options:
             assert "launch log confirmed:" in result.stdout, (mode, result.stdout)
             assert "cold-boot state are not verified" in result.stdout
             assert names.index("ssh") < names.index("curl")
-            assert json.loads((root / "payload.json").read_text())["path"].endswith("/" + dest)
+            assert json.loads((root / "payload.json").read_text())["path"] == directory + dest
         else:
             assert "launch log confirmed:" not in result.stdout
         if "--no-launch" in options:
-            assert names == ["scp"], names
+            assert "curl" not in names and "scp" in names
         if mode in ("scp_error", "baseline_error", "bad_boundary") or not named or expect == 2:
             assert "curl" not in names, names
         if mode in ("stale", "wrong", "suffix", "substring", "partial"):
@@ -125,6 +157,7 @@ def check(mode, *, expect=0, options=(), dest="target.32x", named=True):
             assert "2026/11/07 00:43:01 INFO game started: Sega32X/target.32x (" + seconds + "s)" in result.stdout
         if "scp" in names:
             call = next(call for call in calls if call[0] == "scp")
+            assert call[-1] == "root@test.invalid:" + directory + dest
             assert call[1] == "-q" and "-O" not in call, call
 
 
@@ -135,8 +168,16 @@ for mode in ("stale", "wrong", "suffix", "substring", "partial", "rotate", "trun
     check(mode, expect=1)
 check("no_launch", options=("--no-launch",))
 check("no_target", named=False, expect=2)
+check("fresh", options=("--launch-only",))
+check("mgl", options=("--mgl",))
+check("stage", options=("--mgl", "--no-launch"))
+check("mismatch", options=("--mgl",), expect=1)
+check("absent", expect=1)
+check("bad_dir", expect=1)
+check("override", expect=2)
+check("unsafe", dest="target.mgl", expect=2)
 for name in ("../target.32x", "target's.32x", "target.32x;bad", "target file.32x", "target\nfile.32x"):
     check("unsafe", dest=name, expect=2)
 missing_arg = subprocess.run(["sh", str(SCRIPT), "--name"], capture_output=True, text=True)
 assert missing_arg.returncode == 2
-print("mister_push: 30 fake-command launch/freshness/error/quoting cases passed")
+print("mister_push: storage, launch, freshness, error and quoting cases passed")

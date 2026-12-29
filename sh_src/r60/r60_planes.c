@@ -909,7 +909,7 @@ R60WALKCODE static volatile uint16_t *r60_walk_plane(volatile uint16_t *pk, unsi
 #endif
 static uint32_t r60_pf_pinned[MD_SLOTS / 32u];
 static unsigned r60_pf_row, r60_pf_npin, r60_pf_cur, r60_pf_hold, r60_pf_clean;
-static unsigned r60_pf_cut_ready;
+static unsigned r60_pf_cut_ready, r60_pf_cut_saw_owner;
 unsigned r60_pf_cut_phase;                        /* 0 play, 1 armed, 2 entering, 3 cut, 4 leaving; publisher scopes atomic back-pressure to this transaction */
 static uint16_t r60_pf_ret_sel[2], r60_pf_ret_xs[2], r60_pf_ret_ys[2];   /* the pages and scroll the game returns to after the cut (saved at the switch in) */
 unsigned r60_pf_stats[6];                        /* [0] slots preloaded [1] art shipped [2] no free way [3] releases [4] return-page walks [5] cut-page walks */
@@ -930,7 +930,10 @@ __attribute__((noinline)) static unsigned r60_pf_cut_hold(uint32_t pages,
                         (w[0x46Bu] == 3u && w[0x420u] == 0x15u &&
                          w[0x422u] != 0u && w[0x422u] <= 2u);
 
-    if (!r60_pf_cut_phase && entering) r60_pf_cut_phase = 1u;
+    if (!r60_pf_cut_phase && entering) {
+        r60_pf_cut_saw_owner = 0u;
+        r60_pf_cut_phase = 1u;
+    }
     if (r60_pf_cut_phase == 1u) {
         /* State 15 identifies this as a beast cut, but precedes the effect by
          * several presented frames.  Arm at count two; hide once that state
@@ -940,6 +943,17 @@ __attribute__((noinline)) static unsigned r60_pf_cut_hold(uint32_t pages,
         else return 0u;
     }
     if (r60_pf_cut_phase == 2u) {
+        /* An early transformation can finish without ever selecting the
+         * face pages. Wait for this effect to take and release ownership.
+         * Before that edge a quiet level is also the normal lead-in. */
+        if (owner) r60_pf_cut_saw_owner = 1u;
+        if (r60_pf_cut_saw_owner && !owner && !cut && !active) {
+            r60_pf_cut_ready = 0u;
+            /* Use the regular exit so the publisher protects the return
+             * packet and the next play packet from an early flip. */
+            r60_pf_cut_phase = 4u;
+            return 1u;
+        }
         if (cut && !active) {
             /* Five renderer windows cover the provisional-pen re-key and its
              * tile uploads.  Releasing earlier exposes blue field cells; the

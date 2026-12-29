@@ -1,5 +1,21 @@
 # Agent tools in this repo
 
+## MiSTer testing
+
+- Use `tools/mister_push.sh --name mister.office.local` for office tests,
+  including one-off scripts. Use the current checkout's helper. Older
+  worktrees and generated build trees can have obsolete storage defaults.
+- Put test ROMs only in `$GAMES_SSD/S32X/_LLM_TESTING/`. Resolve the
+  mounted SSD on every deployment. Never pin a USB number or fall back to
+  `/media/fat/games/`. Stop on a missing or ambiguous drive.
+- Prefer a direct launch. When MGL is required, use `--mgl` and keep links
+  only in `/media/fat/_LLM_TESTING/`. Never stage files at the SD root.
+- For storage checks use `--no-launch` to leave the running core alone.
+  For gameplay checks verify a fresh ROM-named capture. Keep logs local.
+- Give probes identifiable names, reuse their slots and remove only files
+  created by the current run. Preserve existing games, saves, screenshots
+  and user-selected builds. No wildcard cleanup of shared directories.
+
 ## Asking Claude (billed to the API key, not the Max plan)
 
 Use these for open work that reads a lot and returns a short answer: function

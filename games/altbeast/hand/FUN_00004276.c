@@ -184,6 +184,12 @@ end:                                                       /* 0x44AE */
 uint FUN_00004276(undefined4 p_A3,int p_A4,undefined *p_A5)
 {
   byte *a6 = (byte *)A68PTR(_r_unaff_A6);
+  byte was = *a6;
+  /* Both players are polled every tick. Only a start request (bit 1)
+   * or an active editor (bit 2) needs the text and score pointers. */
+  if (!(was & 6u)) return 0;
+  *a6 = (byte)(was & ~2u);
+
   const byte *a3 = (const byte *)A68PTR(p_A3);
   byte *a4 = (byte *)A68PTR(p_A4);
   byte *a5 = (byte *)A68PTR(p_A5);
@@ -191,8 +197,6 @@ uint FUN_00004276(undefined4 p_A3,int p_A4,undefined *p_A5)
   byte *a0, *a1, *row;
   uint d0, d1, i;
   ushort a4w = (ushort)A68OF16((unsigned)a4);
-  byte was = *a6;
-  *a6 = (byte)(was & ~2u);
   text = hs_text(a4);
   if (was & 2) {                                           /* 0x4284: the entry starts */
     if (hs_rank(a4, &d0, &d1, &row)) {                     /* not on the table */
@@ -217,7 +221,6 @@ uint FUN_00004276(undefined4 p_A3,int p_A4,undefined *p_A5)
     a5[9] = (byte)d1;
     hs_timer(a4, a5);
   } else {
-    if (!(*a6 & 4)) return 0;
     a0 = tbase + (short)((a5[10] << 8) | a5[11]);          /* 0x42D8 */
     a1 = (byte *)W68((short)((a5[12] << 8) | a5[13]));
     hs_rank(a4, &d0, &d1, &row);

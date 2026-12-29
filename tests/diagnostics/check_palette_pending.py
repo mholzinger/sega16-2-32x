@@ -19,8 +19,10 @@ def body(text,needle):
 def clean(text):return re.sub(r'\s+','',re.sub(r'/\*.*?\*/|//[^\n]*','',text,flags=re.S))
 def host(text):
  text=text.replace('*(volatile uint16_t*)VDP_CTRL_PORT','control').replace('*vdp_ctrl_wide','command')
- text=re.sub(r'\(volatile uint16_t\*\)(0x[0-9A-Fa-f]+(?:uL|u)?)',r'mem16(\1)',text)
+ text=re.sub(r'\(volatile uint16_t\s*\*\)(0x[0-9A-Fa-f]+(?:uL|u)?)',r'mem16(\1)',text)
  text=text.replace('((uint32_t)r60_palette_hold)','((uint32_t)(uintptr_t)r60_palette_hold)').replace('((uint32_t)(sc + 688))','((uint32_t)(uintptr_t)(sc + 688))')
+ # Map pointers back to the simulated bus instead of truncating host addresses.
+ text=re.sub(r'md_consume\(\(uint32_t\)(ea|eb)\)',r'md_consume(packet_address(\1))',text)
  return text
 md=expanded(ROOT/'md_src/md_main.c');shim=(ROOT/'md_src/r60_shim.h').read_text();fe=(ROOT/'md_src/frontend.c').read_text()
 old_dir=ROOT/'build/codex-working-set/wsplay06/source'
@@ -53,11 +55,31 @@ source=r'''
 static uint16_t fb[0x10000],sys[0x100],wram[0x8000],vdp[8],comm[16];
 static volatile uint16_t r60_palette_hold[64],r60_palette_pending;
 static uint16_t packet[752],cram[64];static unsigned reg[32],dmas,stages,consumes;
+static uint16_t r60_shim_seq;
+#ifdef R60_WRAM_PLANES
+#include "r60_wram_planes.h"
+#ifdef R60_WRAM_DMA
+static void r60_dma_copy(volatile uint16_t *d,const volatile uint16_t *s,unsigned words){
+ while(words--) *d++=*s++;
+}
+#endif
+static uint16_t r60_wram_a[R60_WRAM_PLANES_A_MAX], r60_wram_b[R60_WRAM_PLANES_B_MAX];
+static unsigned r60_wram_ready, r60_wram_uploads;
+#endif
 static volatile uint8_t r60_shim_idle;static uint8_t r60_md_consuming,r60_tb_blank_resident;
 static uint16_t *mars_comm0=comm,*mars_comm2=comm+1,*mars_comm8=comm+4,*mars_comm12=comm+6;
 static uint16_t *mem16(uint32_t a){if(a>=0x840000&&a<0x860000)return fb+(a-0x840000)/2;if(a>=0xff0000)return wram+(a-0xff0000)/2;if(a>=0xa15100&&a<0xa15300)return sys+(a-0xa15100)/2;if(a>=0xc00000&&a<0xc00010)return vdp+(a-0xc00000)/2;abort();}
 struct Control{void operator=(uint16_t v)const{C((v&0xc000)==0x8000);reg[(v>>8)&31]=v&255;}};static Control control;
 struct Command{void operator=(uint32_t v)const{C(v==0xc0000080u);C(reg[15]==2);C((reg[19]|reg[20]<<8)==64);uint32_t a=((reg[21]|reg[22]<<8|reg[23]<<16)<<1)&0xffffffu;const volatile uint16_t *src=0;if(a==((uintptr_t)r60_palette_hold&0xffffffu))src=r60_palette_hold;else if(a==((uintptr_t)(packet+688)&0xffffffu))src=packet+688;C(src);for(unsigned i=0;i<64;i++)cram[i]=src[i];dmas++;}};static Command command;
+static uint32_t packet_address(const volatile uint16_t *p){
+ if(p==mem16(0x857000))return 0x857000;
+ if(p==mem16(0x85e800))return 0x85e800;
+#ifdef R60_WRAM_PLANES
+ if(p==r60_wram_a)return 0xff0000;
+ if(p==r60_wram_b)return 0xff1000;
+#endif
+ abort();
+}
 static void md_stage_play(void){stages++;}static void md_consume(uint32_t a){(void)a;consumes++;}
 static unsigned short read_joypad(unsigned n){(void)n;return 0;}static unsigned md_to_arcade(unsigned n){(void)n;return 255;}
 static int frontend_input(unsigned short n){(void)n;return 0;}static void snd_vint(void){}
@@ -71,8 +93,11 @@ static void queue_source(void){volatile uint16_t *sc=packet;uint16_t palp=0x8000
 static void setup(unsigned beam,unsigned tag){memset(fb,0,sizeof(fb));memset(sys,0,sizeof(sys));memset(cram,0,sizeof(cram));memset(reg,0,sizeof(reg));dmas=stages=consumes=0;r60_palette_pending=0;vdp[4]=(uint16_t)(beam<<8);for(unsigned i=0;i<64;i++)packet[688+i]=(uint16_t)(tag+i*13);}
 int main(){
  for(unsigned b=0;b<256;b++){
-  setup(0,0x123);queue_source();C(r60_palette_pending&&dmas==0);vdp[4]=(uint16_t)(b<<8);sys[0]=0x8000;shim_vblank();
-  if(b>=0xe0&&b<0xf8){C(!r60_palette_pending&&dmas==1);for(unsigned i=0;i<64;i++)C(cram[i]==packet[688+i]);shim_vblank();C(dmas==1);}else C(r60_palette_pending&&dmas==0);
+  setup(0,0x123);queue_source();C(r60_palette_pending&&dmas==0);
+  // A deferred transfer must survive reuse of the framebuffer packet.
+  for(unsigned i=0;i<64;i++)packet[688+i]=0;
+  vdp[4]=(uint16_t)(b<<8);sys[0]=0x8000;shim_vblank();
+  if(b>=0xe0&&b<0xf8){C(!r60_palette_pending&&dmas==1);for(unsigned i=0;i<64;i++)C(cram[i]==0x123+i*13);shim_vblank();C(dmas==1);}else C(r60_palette_pending&&dmas==0);
  }
  setup(0,0x234);queue_source();vdp[4]=0xe000;sys[0]=0x8000;for(unsigned i=0;i<3;i++)old_shim_vblank();C(r60_palette_pending&&dmas==0);shim_vblank();C(!r60_palette_pending&&dmas==1&&consumes==0);
  setup(0,0x345);queue_source();for(unsigned i=0;i<64;i++)packet[688+i]=(uint16_t)(0x777+i);queue_source();vdp[4]=0xe100;shim_vblank();C(dmas==1&&!r60_palette_pending);for(unsigned i=0;i<64;i++)C(cram[i]==0x777+i);
@@ -85,8 +110,10 @@ int main(){
 source=source.replace('@HELPER@',host(helper)).replace('@RESET@',host(reset)).replace('@QUEUE@',host(queue)).replace('@ACTIVE@',host(active)).replace('@OLD@',host(old_active.replace('void shim_vblank(','void old_shim_vblank(')))
 with tempfile.TemporaryDirectory(prefix='palette-pending-')as d:
  d=Path(d);cpp=d/'check.cpp';cpp.write_text(source);binary=d/'check'
- subprocess.run(['clang++','-std=c++11','-O1','-Wall','-Wextra','-Werror','-Wno-unused-variable','-Wno-unused-function','-fsanitize=address,undefined',*flags,str(cpp),'-o',str(binary)],check=True)
- subprocess.run([str(binary)],check=True)
+ for mode in (['-UR60_WRAM_PLANES'], ['-DR60_WRAM_PLANES'],
+              ['-DR60_WRAM_PLANES','-DR60_WRAM_DMA']):
+  subprocess.run(['clang++','-std=c++11','-O1','-Wall','-Wextra','-Werror','-Wno-unused-variable','-Wno-unused-function','-fsanitize=address,undefined',*flags,*mode,'-I'+str(ROOT/'sh_src/r60'),str(cpp),'-o',str(binary)],check=True)
+  subprocess.run([str(binary)],check=True)
  # Frontend reset remains active without TILEBATCH and disappears when this
  # queue feature is absent; preprocess the real service, not a mirrored test.
  service=body(fe,'FE_RAM void frontend_service(')

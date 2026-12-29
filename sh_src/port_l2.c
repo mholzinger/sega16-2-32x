@@ -431,10 +431,20 @@ PORTHOT uint port_object_dispatch(void)
         {
             unsigned int a68 = ((unsigned int)slot[2] << 24) | ((unsigned int)slot[3] << 16)
                              | ((unsigned int)slot[4] << 8)  |  (unsigned int)slot[5];
-            unsigned int lo = 0, hi = port_handlers_n;
-            while (lo < hi) {                          /* table is sorted by a68 */
-                unsigned int mid = (lo + hi) >> 1;
-                if (port_handlers[mid].a68 < a68) lo = mid + 1; else hi = mid;
+            /* Cache a table index, never a callable pointer. A slot can be
+             * replaced by an earlier handler during this very scan. Read the
+             * live key above and validate all 32 bits before reusing the hint.
+             * Zero is a valid initial guess, so resets need no invalidation. */
+            static unsigned short last_handler[SLOTS];
+            unsigned int lo = last_handler[i];
+            if (lo >= port_handlers_n || port_handlers[lo].a68 != a68) {
+                unsigned int hi = port_handlers_n;
+                lo = 0;
+                while (lo < hi) {
+                    unsigned int mid = (lo + hi) >> 1;
+                    if (port_handlers[mid].a68 < a68) lo = mid + 1; else hi = mid;
+                }
+                last_handler[i] = (unsigned short)lo;
             }
             {   uint h;
                 for (h = 0; h < NHANG; h++)
@@ -1532,7 +1542,13 @@ PORTCODE static void l2m_io_tape(void)
  * frame at a time; this records the port's, so the two can be diffed and the FIRST
  * control-flow divergence named instead of guessed at. 1024 ticks is ~17 s of attract,
  * which covers the boot and the whole eye sequence. */
-volatile unsigned int port_mark_ring[64];    /* was 192: .bss sat exactly at 0x06019000 (rd42) and the 2026-10-04 re-export's 11 functions needed room */   /* (tick << 16) | marker, CHANGES only */
+/* Packed replays also carry the 440-byte tick mirror. Keep their write-only
+ * marker history in the linker-bounded scratch space above work RAM.
+ * Only [0, min(port_mark_n, 64)) is valid. The count remains zeroed BSS. */
+#if defined(PORT_GODMODE) && defined(R60_BARE_MACRO_SCRATCH)
+__attribute__((section(".macro_scratch")))
+#endif
+volatile unsigned int port_mark_ring[64];    /* (tick << 16) | marker, changes only */
 /* AND THE STATE MACHINE'S OWN TIMELINE: (tick << 8) | f031, one entry per CHANGE.
  * The arcade's is 0x00@7 0x04@15 0x08@19 0x0C@447 0x10@1168 0x14@1481, so a
  * side-by-side says WHERE the cold boot first falls behind -- which is the question

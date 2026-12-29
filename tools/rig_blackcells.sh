@@ -30,8 +30,10 @@ fi
 M="$MISTER"
 SHOTS=/media/fat/screenshots/S32X
 mkdir -p "$OUT"
-ssh -o ConnectTimeout=8 "$M" "rm -f $SHOTS/*$NAME* 2>/dev/null; mkdir -p $SHOTS" || true
 tools/mister_push.sh "$ROM" "$NAME"
+# Limit retrieval to newly created captures for this exact test ROM.
+pattern="$SHOTS/*-${NAME%.32x}.png"
+before=$(ssh -o ConnectTimeout=8 "$M" "ls -t $pattern 2>/dev/null | head -1")
 i=0
 while [ "$i" -lt "$N" ]; do
   sleep "$GAP"
@@ -40,6 +42,9 @@ while [ "$i" -lt "$N" ]; do
 done
 sleep 2
 echo "pulling the rig's own rom-named shots"
-scp -q "$M:$SHOTS/*$(basename "$NAME" .32x)*" "$OUT/" 2>/dev/null || \
-  scp -q "$M:$SHOTS/*" "$OUT/" 2>/dev/null || echo "  (no shots pulled)"
+shots=$(ssh -o ConnectTimeout=8 "$M" "ls -t $pattern 2>/dev/null || true")
+for shot in $shots; do
+  [ "$shot" != "$before" ] || break
+  scp -q "$M:$shot" "$OUT/"
+done
 ls -l "$OUT" | tail -n +2 | awk '{print "  "$9"  "$5}'

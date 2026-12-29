@@ -124,10 +124,9 @@ semantics; they get simplified or removed.
              **MISTERBOOT=1 IS NOT OPTIONAL.** Without the slave SDRAM
              warm-up the rom boots on ares and is BLACK on hardware —
              six black captures in a row on 2026-09-08 were nothing else.
-    deploy   scp rom/X.32x root@mister.office.local:/media/fat/games/S32X/NAME.32x
-    launch   curl -s -X POST http://mister.office.local:8182/api/games/launch \
-               -H 'Content-Type: application/json' \
-               -d '{"path":"/media/fat/games/S32X/NAME.32x"}'
+    deploy   tools/mister_push.sh --name mister.office.local rom/X.32x NAME.32x
+             See AGENTS.md for SSD storage and optional --mgl launches.
+             --no-launch stages files without interrupting the core.
     VERIFY   ssh root@mister.office.local 'tail -1 /tmp/remote.log'
              -> must show "game started: Sega32X/NAME.32x".
              **NEVER trust /tmp/ACTIVEGAME — mrext writes it itself.**

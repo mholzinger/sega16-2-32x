@@ -438,6 +438,14 @@ void speech_pump_chunk(void);
 #include "r60_clear.inc"             /* the clear passes over the hidden bank, and the text heal */
 #include "r60_macro.inc"             /* macro packets: bind, probe, plan and live draw */
 
+#ifdef R60_MACRO_PHASE_GATE
+/* The phase follows its snapshot slot. The slave reads it only after
+ * claiming DRAWSEQ, under the same ownership rules as the sprite table. */
+static uint16_t r60_macro_snapshot_mask[2];
+#define R60_MACRO_SNAPSHOT_MASK(seq) \
+    (((volatile uint16_t *)((uintptr_t)r60_macro_snapshot_mask | 0x20000000u))[(seq) & 1u])
+#endif
+
 #ifdef R60_CUT_CENSUS
 /* Publish the first complete cut before drawing the persistent result row.
  * Both CPUs read this record uncached. The marker is written after the values. */
@@ -666,6 +674,7 @@ static __attribute__((noinline)) void r60_rs_bars(void)
 
 __attribute__((noinline)) static void frontend_slave_pause(void)
 {
+    R60_ZB_RESET();
     MARS_SYS_COMM6 = FE_SLAVE_IDLE;
     while (FE_WAITING(MARS_SYS_COMM12)) {
         unsigned delay;
@@ -705,6 +714,7 @@ R60CODE void s_main(void)
 #ifdef LAUNCHER
     { extern void launcher_secondary(void); launcher_secondary(); }   /* r60_launcher.c: until the primary is done with the launcher's page */
 #endif
+    R60_ZB_RESET();
     /* A cold-boot request can park before the first render pass. */
     if (MARS_SYS_COMM12 == FE_REQUEST) frontend_slave_pause();
     /* The ready post precedes the master's framebuffer ownership write. */
@@ -717,6 +727,9 @@ R60CODE void s_main(void)
     for (;;) {
         uint16_t go = R60_GO;
         unsigned r60_ws_active;
+#ifdef R60_MACRO_PHASE_GATE
+        unsigned macro_allowed;
+#endif
         /* THE PHYSICAL WRITE BANK (sw226). Tracked, not read: go & 1 advances every pass but a
          * HOLDFLIP pass does not flip, and the FS bit (sw225) does not hold on the MiSTer (the
          * rig stuck on the title, SEGA mark flickering). r60_bkp starts at go & 1 and toggles only
@@ -796,12 +809,17 @@ R60CODE void s_main(void)
             {
                 uint16_t previous_page_generation = r60_page_seen;
                 R60_PAGE_SLAVE();            /* completed switch: purge every page-derived cache first */
-                if (previous_page_generation != r60_page_seen)
+                if (previous_page_generation != r60_page_seen) {
+                    R60_ZB_RESET();
                     r60_mc_page_changed();
+                }
             }
             /* The accepted GO lease keeps this committed page stable until
              * DONE. Bind once, after its generation/cache boundary. */
             r60_ws_active = R60_WS_PAGE_VALID(R60_PAGE_CURRENT);
+#ifdef R60_MACRO_PHASE_GATE
+            macro_allowed = r60_mc_live_enabled & R60_MACRO_SNAPSHOT_MASK(R60_DRAWSEQ);
+#endif
 #ifdef R60_BAKEARTCHECK
             if (!r60_sp_cache.lookups) { unsigned k_; for (k_ = 0; k_ < 8u; k_++) r60_sp_checks[k_] = 0; }
 #endif
@@ -1093,7 +1111,11 @@ R60CODE void s_main(void)
                 uint16_t d2 = e[2];
                 if (d2 & 0x8000) break;                  /* terminator */
                 { unsigned k4; for (k4 = 0; k4 < 8u; k4++) ks_rec[bkp][i][k4] = e[k4]; }
-                if ((r60_mc_live_active || r60_mc_live_skip_count ||
+                if (
+#ifdef R60_MACRO_PHASE_GATE
+                    macro_allowed &&
+#endif
+                    (r60_mc_live_active || r60_mc_live_skip_count ||
                      r60_mc_record_key(e) == SPRITE_WORKSET_MACRO_TARGET_KEY) &&
                     r60_mc_draw_live(bkp, i, e, r60_ws_active)) {
                     drew++; continue;
@@ -1524,6 +1546,10 @@ R60CODE void m_main(void)
                 volatile uint32_t *dp = (volatile uint32_t *)R60_SNAPSLOT(nxt);
                 unsigned i;
                 for (i = 0; i < 256u; i++) dp[i] = sp[i];
+#ifdef R60_MACRO_PHASE_GATE
+                R60_MACRO_SNAPSHOT_MASK(nxt) = r60_game_macro_mask(
+                    (const volatile uint8_t *)((uintptr_t)WRAM_BASE | 0x20000000u));
+#endif
                 R60_SNAPSEQ = nxt; R60_EVPUT(6); MBTG(4);
             } else { R60_DIAG2[9]++; R60_EVPUT(7); }   /* snapshot skipped: slot busy */
         }
@@ -1562,6 +1588,18 @@ R60CODE void m_main(void)
                  * the 68K's span every vint, and once the hold ends this retry was off: pur1's attract
                  * stranded one for ~530 frames (no packet after f2107, the high-score table never drawn). */
                 else if (r60_stage_full) r60_planes_prepare();
+#if defined(R60_IDLE_SPINS) && R60_IDLE_SPINS != 0
+#if R60_IDLE_SPINS < 1 || R60_IDLE_SPINS > 127
+#error "R60IDLESPINS must be 0..127"
+#endif
+                /* Space uncached polls while the slave draws. Keep plane retries
+                 * and mapper handshakes at full speed. DT/BF uses one register,
+                 * leaves interrupts enabled and exits even without a VINT. */
+                else if (!R60_PAGE_PENDING && !R60_COMM_IDLE_MAP) {
+                    unsigned remaining = R60_IDLE_SPINS;
+                    __asm__ volatile ("1: dt %0\n\tbf 1b" : "+r"(remaining) : : "t");
+                }
+#endif
                 if (R60_GO != lg)     { lg = R60_GO;     R60_EVPUT(2); }
                 if (R60_DONE != ld)   { ld = R60_DONE;   R60_EVPUT(3); }
                 if (R60_FMDOWN != lf) { lf = R60_FMDOWN; R60_EVPUT(lf ? 8 : 4); }

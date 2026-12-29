@@ -412,6 +412,15 @@ SECTIONS {
 	       "the port's coroutine stack overlaps the I/O shadow pages or the odd bucket (mars.ld .portstack vs the Makefile's --io-base)")
 	.portio   0x0602C600 (NOLOAD) : { . = . + 0x600; } > ram
 	.portwram 0x0602CC00 (NOLOAD) : { . = . + 0x4000; } > ram
+	/* Live macro plans are filled by the slave before use. Keep them in the
+	 * gap after work RAM so their size cannot push out the hot game code. */
+	.macro_scratch 0x06030C00 (NOLOAD) : {
+		*(.macro_scratch)
+	} > ram
+	ASSERT(SIZEOF(.macro_scratch) == 0 || ADDR(.portmirror) + SIZEOF(.portmirror) <= ADDR(.macro_scratch),
+	       ".portmirror overlaps macro scratch")
+	ASSERT(ADDR(.macro_scratch) + SIZEOF(.macro_scratch) <= ADDR(.ramtext),
+	       "macro scratch exceeds the gap before .ramtext")
 	ASSERT(_end <= 0x06019000,
 	       ".bss grew into the renderer's region block at 0x06019000")
 	ASSERT(0x0602C800 + 0x400 <= 0x0602CC00,

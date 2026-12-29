@@ -100,9 +100,19 @@ static inline void r60_ws_commit(volatile uint16_t *cur,
 #ifndef R60_WS_PAGE_VALID
 #define R60_WS_PAGE_VALID(page) ((page) == R60_WS_PAGE)
 #endif
-static inline const volatile uint32_t *r60_ws_zb_find_index(unsigned page,
+/* A bit certifies the raw rows of one immutable directory entry. The slave
+ * owns the set and clears it before looking at another atlas generation.
+ * Larger directories remain valid. Entries 64 and up always take the scan. */
+struct r60_zb_proofs {
+    uint32_t valid[2];
+};
+static inline void r60_zb_forget(struct r60_zb_proofs *proofs)
+{
+    proofs->valid[0] = proofs->valid[1] = 0;
+}
+static inline const volatile uint32_t *r60_ws_zb_lookup(unsigned page,
     const volatile uint32_t *ix, unsigned extent, uint32_t key, unsigned zoom,
-    unsigned *pose_index)
+    unsigned *pose_index, struct r60_zb_proofs *proofs)
 {
     unsigned bytes,n,lo=0,hi,off,at,rows,width;
     if (!R60_WS_PAGE_VALID(page) || !ix || extent<16u || (extent&3u) ||
@@ -121,19 +131,38 @@ static inline const volatile uint32_t *r60_ws_zb_find_index(unsigned page,
     if ((off&3u) || off<16u+12u*n || off>bytes-4u) return 0;
     at=off>>2;rows=ix[at]>>16;width=ix[at]&65535u;
     if (!rows || rows>224u || width>320u) return 0;
-    /* Independently bound every raw row before the assembly consumer reads it.
-     * Raw ZB1 extents are negative exact pixel ends, never AB1 word counts. */
-    for (unsigned r=0;r<rows;r++) {
-        uint32_t hdr;unsigned groups,end;
-        if (++at>=bytes/4u) return 0;
-        hdr=ix[at];groups=(hdr>>16)&255u;
-        end=(0u-(hdr&65535u))&65535u;
-        if (!end || end>width || ((hdr>>24)+groups)*4u>((end+3u)&~3u) ||
-            groups>bytes/4u-at-1u) return 0;
-        at+=groups;
+#ifdef R60_ZB_PROOFS
+    /* Always recheck the key, zoom, offset and dimensions above. Publish a
+     * proof only after checking even the rows below a clipped draw. */
+    uint32_t bit = 1u << (lo & 31u);
+    uint32_t *word = proofs && lo < 64u ? &proofs->valid[lo >> 5] : 0;
+    if (!word || !(*word & bit))
+#else
+    (void)proofs;
+#endif
+    {
+        /* Negative extents encode exact pixel ends, not AB1 word counts. */
+        for (unsigned r=0;r<rows;r++) {
+            uint32_t hdr;unsigned groups,end;
+            if (++at>=bytes/4u) return 0;
+            hdr=ix[at];groups=(hdr>>16)&255u;
+            end=(0u-(hdr&65535u))&65535u;
+            if (!end || end>width || ((hdr>>24)+groups)*4u>((end+3u)&~3u) ||
+                groups>bytes/4u-at-1u) return 0;
+            at+=groups;
+        }
+#ifdef R60_ZB_PROOFS
+        if (word) *word |= bit;
+#endif
     }
     if (pose_index) *pose_index=lo;
     return ix+(off>>2);
+}
+static inline const volatile uint32_t *r60_ws_zb_find_index(unsigned page,
+    const volatile uint32_t *ix, unsigned extent, uint32_t key, unsigned zoom,
+    unsigned *pose_index)
+{
+    return r60_ws_zb_lookup(page,ix,extent,key,zoom,pose_index,0);
 }
 static inline const volatile uint32_t *r60_ws_zb_find(unsigned page,
     const volatile uint32_t *ix, unsigned extent, uint32_t key, unsigned zoom)

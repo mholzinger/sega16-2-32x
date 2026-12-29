@@ -176,21 +176,34 @@ static void md_consume(uint32_t pkt_base) {
 				 * already have run into the picture before B starts, so its
 				 * late palette is queued for the next safe blank instead. */
 				if (palp) {
-                    uint16_t pv = (uint16_t)(*(volatile uint16_t*)0xC00008 >> 8);
-                    if (pv >= 0xE0u && pv < 0xF8u) {
-                        r60_palette_pending = 0u; /* this newer palette supersedes a queued one */
-					uint32_t src = ((uint32_t)(sc + 688)) >> 1;
-					*(volatile uint16_t*)VDP_CTRL_PORT = 0x8F02;
-					*(volatile uint16_t*)VDP_CTRL_PORT = 0x9340;
-					*(volatile uint16_t*)VDP_CTRL_PORT = 0x9400;
-					*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9500 | (src & 0xFF));
-					*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9600 | ((src >> 8) & 0xFF));
-					*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9700 | ((src >> 16) & 0x7F));
-					*vdp_ctrl_wide = ((uint32_t)(0xC000u | 0u) << 16) | 0x80u;
-					(*(volatile uint16_t*)0xFFA164)++;                 /* diag: palettes landed first */
-                    } else {
-                        for (uint16_t i = 0; i < 64u; i++) r60_palette_hold[i] = sc[688u + i];
+#ifdef R60_WRAM_DMA
+                    /* A direct packet can disappear at the next flip. Save the
+                     * palette before sampling the beam. The drain checks the
+                     * safe CRAM window after the last framebuffer read. */
+                    if (sc != r60_wram_b && sc != r60_wram_a) {
+                        r60_dma_copy(r60_palette_hold, sc + R60_WRAM_PLANES_PALETTE, 64u);
                         r60_palette_pending = 1u;
+                        r60_palette_drain();
+                        if (!r60_palette_pending) (*(volatile uint16_t*)0xFFA164)++;
+                    } else
+#endif
+                    {
+                        uint16_t pv = (uint16_t)(*(volatile uint16_t*)0xC00008 >> 8);
+                        if (pv >= 0xE0u && pv < 0xF8u) {
+                            r60_palette_pending = 0u; /* this newer palette supersedes a queued one */
+                            uint32_t src = ((uint32_t)(sc + 688)) >> 1;
+                            *(volatile uint16_t*)VDP_CTRL_PORT = 0x8F02;
+                            *(volatile uint16_t*)VDP_CTRL_PORT = 0x9340;
+                            *(volatile uint16_t*)VDP_CTRL_PORT = 0x9400;
+                            *(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9500 | (src & 0xFF));
+                            *(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9600 | ((src >> 8) & 0xFF));
+                            *(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9700 | ((src >> 16) & 0x7F));
+                            *vdp_ctrl_wide = ((uint32_t)(0xC000u | 0u) << 16) | 0x80u;
+                            (*(volatile uint16_t*)0xFFA164)++;                 /* diag: palettes landed first */
+                        } else {
+                            for (uint16_t i = 0; i < 64u; i++) r60_palette_hold[i] = sc[688u + i];
+                            r60_palette_pending = 1u;
+                        }
                     }
 					palp = 0;                                          /* the gated block below is skipped */
 				}
@@ -210,15 +223,10 @@ static void md_consume(uint32_t pkt_base) {
 				// Everything appends to the 0xFFA400 buffer, flushed by
 				// md_stage_play inside the NEXT vblank via DMA. The V
 				// stage probes now time the staging copy, not port writes.
-				/* R60 DIRECT CONSUME — no WRAM staging, no stage_play.
-				 * The staging indirection existed because the legacy
-				 * consume ran MID-FRAME (beam on the picture); under R60
-				 * this runs at vint top, INSIDE vblank, so the payload
-				 * goes straight to the VDP — and by DMA FROM THE FB
-				 * WINDOW (source 0x85xxxx), the commercial-title idiom.
-				 * The 68K copy loop it replaces was the whole post
-				 * delay: measured +3..+40 beam lines (f703 blew the
-				 * 1748-tick flip guard outright), 26%% flips declined. */
+				/* Map rows and tile art can come from the VInt queue or a
+                 * direct packet during a hold. R60_WRAM_DMA stages the latter
+                 * in 68000 work RAM before the VDP reads it. CPU writes of
+                 * scroll values and edge cells need no DMA buffer. */
 				{
 				(*(volatile uint16_t*)0xFFB0B2) =
 					*(volatile uint16_t*)0xC00008;
@@ -246,6 +254,9 @@ static void md_consume(uint32_t pkt_base) {
 							 * lead covers (9-12 px a frame against a 9-window
 							 * row rotation), so the master ships the whole
 							 * 64-cell plane row in plane order: one DMA. */
+#ifdef R60_WRAM_DMA
+							r60_vram_upload(e, 64u, (uint16_t)rb);
+#else
 							uint32_t src = ((uint32_t)e) >> 1;
 							*(volatile uint16_t*)VDP_CTRL_PORT = 0x9340;
 							*(volatile uint16_t*)VDP_CTRL_PORT = 0x9400;
@@ -254,6 +265,7 @@ static void md_consume(uint32_t pkt_base) {
 							*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9700 | ((src >> 16) & 0x7F));
 							*vdp_ctrl_wide = ((uint32_t)(0x4000u | (rb & 0x3FFFu)) << 16)
 								| (((rb >> 14) & 3u) | 0x80u);
+#endif
 							e += 64;
                             r60_md_completed();
 							continue;
@@ -271,6 +283,9 @@ static void md_consume(uint32_t pkt_base) {
 							uint16_t l1 = (uint16_t)(64u - pc);
 							if (l1 > nc2) l1 = nc2;
 							uint32_t a = rb + (uint32_t)pc * 2u;
+#ifdef R60_WRAM_DMA
+							r60_vram_upload(e, l1, (uint16_t)a);
+#else
 							uint32_t src = ((uint32_t)e) >> 1;
 							*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9300 | (l1 & 0xFF));
 							*(volatile uint16_t*)VDP_CTRL_PORT = 0x9400;
@@ -279,6 +294,7 @@ static void md_consume(uint32_t pkt_base) {
 							*(volatile uint16_t*)VDP_CTRL_PORT = (uint16_t)(0x9700 | ((src >> 16) & 0x7F));
 							*vdp_ctrl_wide = ((uint32_t)(0x4000u | (a & 0x3FFFu)) << 16)
 								| (((a >> 14) & 3u) | 0x80u);
+#endif
 							e += l1;
 							st = (uint16_t)(st + l1);
 							nc2 = (uint16_t)(nc2 - l1);
@@ -328,6 +344,8 @@ static void md_consume(uint32_t pkt_base) {
 					(*(volatile uint16_t*)0xFFB0B6) =
 						*(volatile uint16_t*)0xC00008;
 				}
+#ifndef R60_WRAM_DMA
+                /* Legacy late palette path. WRAM DMA requires PAL_FIRST. */
 				if (palp)
 				{	/* live BG palette: DMA 48 FB words -> CRAM 16-63.
 					 * VBLANK-GATED (2026-09-03, Mike's "black MD dots"): a
@@ -388,6 +406,7 @@ static void md_consume(uint32_t pkt_base) {
 						(*(volatile uint16_t*)0xFFA162)++;                 /* deferrals */
 					}
 				}
+#endif
 				}
 				(*(volatile uint16_t*)0xFFB0B8) =
 					*(volatile uint16_t*)0xC00008;    // V after CRAM stage
